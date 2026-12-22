@@ -86,7 +86,7 @@ export class ArtifactService {
     }
     return {
       filePath: resolvedFile,
-      contentType: artifact.format === 'clash' ? 'application/yaml; charset=utf-8' : 'text/plain; charset=utf-8'
+      contentType: 'text/plain; charset=utf-8'
     }
   }
 

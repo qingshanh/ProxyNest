@@ -71,6 +71,9 @@ export function SettingsPage() {
 
   const [dedupeMode, setDedupeMode] = useState('endpoint')
   const [autoDeleteFailedFetches, setAutoDeleteFailedFetches] = useState(3)
+  const [maxNodesPerSource, setMaxNodesPerSource] = useState(20000)
+  const [maxNodesPerBatch, setMaxNodesPerBatch] = useState(50000)
+  const [truncateOverLimit, setTruncateOverLimit] = useState(true)
   const [aliveTimeoutMs, setAliveTimeoutMs] = useState(30000)
   const [speedTimeoutMs, setSpeedTimeoutMs] = useState(30000)
   const [unlockTimeoutMs, setUnlockTimeoutMs] = useState(30000)
@@ -124,6 +127,9 @@ export function SettingsPage() {
       setUnlockConcurrency(data.concurrency.unlockRecommended)
       setDedupeMode(data.dedupe.defaultMode)
       setAutoDeleteFailedFetches(data.subscriptions.autoDeleteFailedFetches)
+      setMaxNodesPerSource(data.subscriptions.maxNodesPerSource ?? 20000)
+      setMaxNodesPerBatch(data.subscriptions.maxNodesPerBatch ?? 50000)
+      setTruncateOverLimit(data.subscriptions.truncateOverLimit ?? true)
       setAliveTimeoutMs(data.probeTimeouts.aliveMs)
       setSpeedTimeoutMs(data.probeTimeouts.speedMs)
       setUnlockTimeoutMs(data.probeTimeouts.unlockMs)
@@ -289,7 +295,18 @@ export function SettingsPage() {
 
   const saveDedupe = async () => {
     setSaving(true)
-    try { await api.settings.patch({ dedupe: { defaultMode: dedupeMode }, subscriptions: { autoDeleteFailedFetches } }); showMsg('success', '已保存') }
+    try {
+      await api.settings.patch({
+        dedupe: { defaultMode: dedupeMode },
+        subscriptions: {
+          autoDeleteFailedFetches,
+          maxNodesPerSource,
+          maxNodesPerBatch,
+          truncateOverLimit
+        }
+      })
+      showMsg('success', '订阅限制与去重策略已保存')
+    }
     catch (e) { showMsg('error', e instanceof Error ? e.message : '保存失败') }
     finally { setSaving(false) }
   }
@@ -551,8 +568,8 @@ export function SettingsPage() {
 
         {/* Dedupe & Auto-delete */}
         <div className="card">
-          <div className="card-header">去重与自动清理</div>
-          <div className="form-row" style={{ alignItems: 'flex-start' }}>
+          <div className="card-header">订阅限制、去重与自动清理</div>
+          <div className="grid-2" style={{ alignItems: 'flex-start', marginBottom: 12 }}>
             <div className="form-group">
               <label>默认去重策略</label>
               <select value={dedupeMode} onChange={(e) => setDedupeMode(e.target.value)}>
@@ -567,10 +584,22 @@ export function SettingsPage() {
             </div>
             <div className="form-group">
               <label>连续失败自动删除阈值 (0=禁用)</label>
-              <input type="number" value={autoDeleteFailedFetches} onChange={(e) => setAutoDeleteFailedFetches(Number(e.target.value))} />
+              <input type="number" min={0} max={100} value={autoDeleteFailedFetches} onChange={(e) => setAutoDeleteFailedFetches(Number(e.target.value))} />
             </div>
-            <button className="btn btn-primary" onClick={saveDedupe} disabled={saving} style={{ flexShrink: 0, marginTop: 24 }}>保存</button>
+            <div className="form-group">
+              <label>单订阅节点上限 (500~200000)</label>
+              <input type="number" min={500} max={200000} step={1000} value={maxNodesPerSource} onChange={(e) => setMaxNodesPerSource(Number(e.target.value))} />
+            </div>
+            <div className="form-group">
+              <label>批量导入总节点上限 (1000~500000)</label>
+              <input type="number" min={1000} max={500000} step={1000} value={maxNodesPerBatch} onChange={(e) => setMaxNodesPerBatch(Number(e.target.value))} />
+            </div>
           </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: '.9em', marginBottom: 12 }}>
+            <input type="checkbox" checked={truncateOverLimit} onChange={(e) => setTruncateOverLimit(e.target.checked)} />
+            节点超限时自动保留前 N 个节点（关闭则整条订阅标记失败）
+          </label>
+          <button className="btn btn-primary" onClick={saveDedupe} disabled={saving}>保存</button>
         </div>
 
         {/* Reusable pool */}

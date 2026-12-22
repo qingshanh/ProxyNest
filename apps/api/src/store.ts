@@ -381,7 +381,10 @@ export class Store {
         defaultMode: 'endpoint'
       },
       subscriptions: {
-        autoDeleteFailedFetches: 3
+        autoDeleteFailedFetches: 3,
+        maxNodesPerSource: this.config.subscriptionMaxNodesPerSource,
+        maxNodesPerBatch: this.config.subscriptionMaxNodesPerBatch,
+        truncateOverLimit: true
       },
       probeTimeouts: {
         aliveMs: 30000,
@@ -541,6 +544,7 @@ export class Store {
     }
     settings.unlockTest = { ...defaults.unlockTest, ...settings.unlockTest }
     settings.geoip = { ...defaults.geoip, ...settings.geoip }
+    settings.subscriptions = { ...defaults.subscriptions, ...(settings.subscriptions ?? {}) }
     settings.reusablePool = { ...defaults.reusablePool, ...settings.reusablePool }
     settings.export = { ...defaults.export, ...(settings.export ?? {}) }
     return settings
@@ -620,6 +624,27 @@ export class Store {
         speedMs: this.clampInt(next.probeTimeouts.speedMs, 1000, 300000, current.probeTimeouts.speedMs),
         unlockMs: this.clampInt(next.probeTimeouts.unlockMs, 1000, 300000, current.probeTimeouts.unlockMs)
       }
+    }
+    if (filtered.subscriptions && typeof filtered.subscriptions === 'object') {
+      next.subscriptions.autoDeleteFailedFetches = this.clampInt(
+        next.subscriptions.autoDeleteFailedFetches,
+        0,
+        100,
+        current.subscriptions.autoDeleteFailedFetches
+      )
+      next.subscriptions.maxNodesPerSource = this.clampInt(
+        next.subscriptions.maxNodesPerSource,
+        500,
+        200000,
+        current.subscriptions.maxNodesPerSource
+      )
+      next.subscriptions.maxNodesPerBatch = this.clampInt(
+        next.subscriptions.maxNodesPerBatch,
+        1000,
+        500000,
+        current.subscriptions.maxNodesPerBatch
+      )
+      next.subscriptions.truncateOverLimit = Boolean(next.subscriptions.truncateOverLimit)
     }
     if (filtered.reusablePool && typeof filtered.reusablePool === 'object') {
       next.reusablePool.maxPoolSize = this.clampInt(

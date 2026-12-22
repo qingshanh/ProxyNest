@@ -324,6 +324,9 @@ export type AppSettings = {
   }
   subscriptions: {
     autoDeleteFailedFetches: number
+    maxNodesPerSource: number
+    maxNodesPerBatch: number
+    truncateOverLimit: boolean
   }
   probeTimeouts: {
     aliveMs: number

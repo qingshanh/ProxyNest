@@ -241,7 +241,12 @@ export type RunProgressNode = {
 export type AppSettings = {
   auth: { sessionTtlDays: number }
   dedupe: { defaultMode: DedupeMode }
-  subscriptions: { autoDeleteFailedFetches: number }
+  subscriptions: {
+    autoDeleteFailedFetches: number
+    maxNodesPerSource: number
+    maxNodesPerBatch: number
+    truncateOverLimit: boolean
+  }
   probeTimeouts: {
     aliveMs: number
     speedMs: number

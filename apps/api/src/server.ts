@@ -1088,7 +1088,10 @@ const main = async (): Promise<void> => {
       throw new HttpError(403, 'SHARE_EXHAUSTED', '该分发链接已达最大访问次数')
     }
 
-    const query = z.object({ format: z.string().optional() }).parse(request.query)
+    const query = z.object({
+      format: z.string().optional(),
+      download: z.string().optional()
+    }).parse(request.query)
     const format = detectShareFormat(
       fileParam,
       query.format,
@@ -1104,10 +1107,13 @@ const main = async (): Promise<void> => {
     const userInfo = expireSec != null
       ? `upload=0; download=0; total=0; expire=${expireSec}`
       : 'upload=0; download=0; total=0'
+    const ext = format === 'clash' ? 'yaml' : 'txt'
+    const forceDownload = query.download === '1' || query.download === 'true'
     reply.header('Cache-Control', 'no-store')
     reply.header('Profile-Title', `base64:${Buffer.from(share.name, 'utf8').toString('base64')}`)
     reply.header('Subscription-Userinfo', userInfo)
-    reply.header('Content-Type', format === 'clash' ? 'application/yaml; charset=utf-8' : 'text/plain; charset=utf-8')
+    reply.header('Content-Type', 'text/plain; charset=utf-8')
+    reply.header('Content-Disposition', forceDownload ? `attachment; filename="proxynest-share.${ext}"` : 'inline')
     return reply.send(content)
   }
 
@@ -1212,8 +1218,12 @@ const main = async (): Promise<void> => {
       publicTokenLimiter.recordInvalid(clientIp)
       throw new HttpError(404, 'NOT_FOUND', 'Not found')
     }
+    const query = z.object({ download: z.string().optional() }).parse(request.query)
+    const forceDownload = query.download === '1' || query.download === 'true'
+    const fallbackName = path.basename(artifact.filePath) || 'subscription.txt'
     reply.header('Cache-Control', 'no-store')
     reply.header('Content-Type', artifact.contentType)
+    reply.header('Content-Disposition', forceDownload ? `attachment; filename="${fallbackName}"` : 'inline')
     return reply.send(fs.createReadStream(artifact.filePath))
   })
 

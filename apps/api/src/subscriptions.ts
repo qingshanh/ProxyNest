@@ -222,17 +222,19 @@ export class SubscriptionService {
     if (items.length > this.config.subscriptionMaxBatchItems) {
       throw new Error(`订阅批量导入数量超过上限 ${this.config.subscriptionMaxBatchItems} 条`)
     }
+    const subSettings = this.store.getSettings().subscriptions
+    const maxNodesPerBatch = subSettings.maxNodesPerBatch ?? this.config.subscriptionMaxNodesPerBatch
     for (const item of normalizedItems) {
       const normalized = this.normalizeInputUrl(item.url)
-      if (rawNodes >= this.config.subscriptionMaxNodesPerBatch) {
+      if (rawNodes >= maxNodesPerBatch) {
         failed.push({
           url: normalized.url,
-          error: `批量导入节点数量已达到上限 ${this.config.subscriptionMaxNodesPerBatch} 个`
+          error: `批量导入节点数量已达到上限 ${maxNodesPerBatch} 个`
         })
         continue
       }
       try {
-        const remainingNodes = Math.max(1, this.config.subscriptionMaxNodesPerBatch - rawNodes)
+        const remainingNodes = Math.max(1, maxNodesPerBatch - rawNodes)
         const source = await this.refreshUrl(normalized.url, item.name, {
           originalUrl: normalized.originalUrl,
           autoDeleteFailedFetches: item.autoDeleteFailedFetches,
@@ -486,13 +488,12 @@ export class SubscriptionService {
     const sourceId = this.store.getSourceByUrl(url)?.id ?? newId('sub')
     try {
       const text = await this.fetchText(url, 20000, {}, signal)
-      const maxNodes = Math.min(
-        this.config.subscriptionMaxNodesPerSource,
-        options.maxNodes ?? this.config.subscriptionMaxNodesPerSource
-      )
+      const subSettings = this.store.getSettings().subscriptions
+      const configMaxPerSource = subSettings.maxNodesPerSource ?? this.config.subscriptionMaxNodesPerSource
+      const maxNodes = Math.min(configMaxPerSource, options.maxNodes ?? configMaxPerSource)
       const parsed = parseSubscriptionContent(preprocessFetchedText(text), sourceId, { maxNodes })
-      if (parsed.truncated) {
-        throw new Error(`订阅节点数量超过上限 ${maxNodes} 个，请拆分订阅或调高 SUBSCRIPTION_MAX_NODES_PER_SOURCE / SUBSCRIPTION_MAX_NODES_PER_BATCH`)
+      if (parsed.truncated && !subSettings.truncateOverLimit) {
+        throw new Error(`订阅节点数量超过上限 ${maxNodes} 个，请在「设置 → 订阅限制」调高上限或开启超限自动截断`)
       }
       if (!parsed.nodes.length) {
         const source = this.store.upsertSource({
