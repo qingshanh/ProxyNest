@@ -3,9 +3,14 @@ import fs from 'node:fs'
 import type { AppConfig } from './config'
 import type { AppDb } from './db'
 import { toShareUri } from './codec'
+import { sanitizePlainObject } from './security'
 import type {
   AppSettings,
   ArtifactEntity,
+  AuthUser,
+  BackupImportResult,
+  BackupImportSection,
+  BackupPayload,
   DedupeMode,
   NodeEntity,
   NormalizedNode,
@@ -15,12 +20,16 @@ import type {
   RunProgress,
   RunStatus,
   RunType,
+  ShareStatus,
+  ShareTargetType,
   SourceEntity,
+  SubscriptionShareEntity,
   TestRunEntity,
   SecurityCheck,
   UnlockMap
 } from './types'
 import {
+  HttpError,
   fromIntBool,
   newId,
   nowIso,
@@ -75,10 +84,30 @@ type ReuseDecision = {
 }
 
 const securityRiskOf = (node: Partial<NodeEntity> | null | undefined): string => node?.security?.risk ?? 'unknown'
+const DANGEROUS_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/
+const ALLOWED_SETTINGS_KEYS = new Set([
+  'auth',
+  'dedupe',
+  'subscriptions',
+  'probeTimeouts',
+  'unlockTest',
+  'geoip',
+  'github',
+  'concurrency',
+  'reusablePool',
+  'export',
+  'telegram',
+  'schedule',
+  'publicBaseUrl'
+])
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('__proxynest_dummy_timing_guard__', 12)
+const DEFAULT_PASSWORDS = ['change-me-before-start', 'admin']
 
 const deepMerge = <T extends Record<string, unknown>>(base: T, patch: Record<string, unknown>): T => {
   const out: Record<string, unknown> = { ...base }
   for (const [key, value] of Object.entries(patch)) {
+    if (DANGEROUS_MERGE_KEYS.has(key)) continue
     if (
       value &&
       typeof value === 'object' &&
@@ -96,6 +125,8 @@ const deepMerge = <T extends Record<string, unknown>>(base: T, patch: Record<str
 }
 
 export class Store {
+  private lastSessionCleanupAt = 0
+
   constructor(
     private readonly db: AppDb,
     private readonly config: AppConfig
@@ -110,17 +141,24 @@ export class Store {
   }
 
   async ensureAdminUser(): Promise<void> {
-    const existing = this.db.get<Row>('SELECT id, password_hash FROM users LIMIT 1')
+    const existing = this.db.get<Row>('SELECT id, username, password_hash FROM users LIMIT 1')
     if (existing) {
+      if (!existing.username || String(existing.username).trim() === '') {
+        this.db.run('UPDATE users SET username = ?, updated_at = ? WHERE id = ?', [
+          this.config.adminUsername,
+          nowIso(),
+          String(existing.id)
+        ])
+      }
       await this.upgradeDefaultAdminPassword(existing)
       return
     }
     const id = 'u_1'
     const now = nowIso()
-    const hash = await bcrypt.hash(this.config.adminPassword, 10)
+    const hash = await bcrypt.hash(this.config.adminPassword, 12)
     this.db.run(
-      'INSERT INTO users (id, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)',
-      [id, hash, now, now]
+      'INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      [id, this.config.adminUsername, hash, now, now]
     )
   }
 
@@ -129,7 +167,7 @@ export class Store {
     const stillDefault = await bcrypt.compare('admin', String(user.password_hash))
     if (!stillDefault) return
     const userId = String(user.id)
-    const hash = await bcrypt.hash(this.config.adminPassword, 10)
+    const hash = await bcrypt.hash(this.config.adminPassword, 12)
     this.db.run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
       hash,
       nowIso(),
@@ -138,46 +176,131 @@ export class Store {
     this.db.run('DELETE FROM sessions WHERE user_id = ?', [userId])
   }
 
-  async verifyPassword(password: string): Promise<string | null> {
-    const user = this.db.get<Row>('SELECT id, password_hash FROM users LIMIT 1')
-    if (!user) return null
+  async verifyCredentials(username: string, password: string): Promise<AuthUser | null> {
+    const trimmed = username.trim()
+    if (!trimmed || !password) {
+      await bcrypt.compare(password || '', DUMMY_PASSWORD_HASH)
+      return null
+    }
+    const user = this.db.get<Row>(
+      'SELECT id, username, password_hash FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1',
+      [trimmed]
+    )
+    if (!user) {
+      await bcrypt.compare(password, DUMMY_PASSWORD_HASH)
+      return null
+    }
     const ok = await bcrypt.compare(password, String(user.password_hash))
-    return ok ? String(user.id) : null
+    if (!ok) return null
+    return {
+      id: String(user.id),
+      username: String(user.username || this.config.adminUsername)
+    }
   }
 
-  async changePassword(oldPassword: string, newPassword: string): Promise<boolean> {
-    const userId = await this.verifyPassword(oldPassword)
-    if (!userId) return false
-    const hash = await bcrypt.hash(newPassword, 10)
-    this.db.run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
-      hash,
+  async isUsingDefaultPassword(userId: string): Promise<boolean> {
+    const user = this.db.get<Row>('SELECT password_hash FROM users WHERE id = ? LIMIT 1', [userId])
+    if (!user) return false
+    const hash = String(user.password_hash)
+    for (const candidate of DEFAULT_PASSWORDS) {
+      if (await bcrypt.compare(candidate, hash)) return true
+    }
+    return false
+  }
+
+  async updateAccount(
+    userId: string,
+    input: { oldPassword: string; newUsername?: string; newPassword?: string }
+  ): Promise<AuthUser> {
+    const user = this.db.get<Row>('SELECT id, username, password_hash FROM users WHERE id = ? LIMIT 1', [userId])
+    if (!user) {
+      throw new HttpError(404, 'USER_NOT_FOUND', '账号不存在')
+    }
+    const ok = await bcrypt.compare(input.oldPassword, String(user.password_hash))
+    if (!ok) {
+      throw new HttpError(400, 'BAD_PASSWORD', '旧密码错误')
+    }
+
+    const currentUsername = String(user.username || this.config.adminUsername)
+    const nextUsername = input.newUsername !== undefined ? input.newUsername.trim() : currentUsername
+    const usernameChanged = nextUsername !== currentUsername
+    const passwordChanged = input.newPassword !== undefined && input.newPassword.length > 0
+
+    if (!usernameChanged && !passwordChanged) {
+      throw new HttpError(400, 'NO_CHANGE', '请填写新的用户名或新密码')
+    }
+    if (usernameChanged) {
+      if (!USERNAME_PATTERN.test(nextUsername)) {
+        throw new HttpError(400, 'BAD_USERNAME', '用户名需为 3-32 位字母、数字、点、下划线或短横线')
+      }
+      const conflict = this.db.get<Row>(
+        'SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id <> ? LIMIT 1',
+        [nextUsername, userId]
+      )
+      if (conflict) {
+        throw new HttpError(409, 'USERNAME_TAKEN', '该用户名已被占用')
+      }
+    }
+    if (passwordChanged && input.newPassword!.length < 8) {
+      throw new HttpError(400, 'WEAK_PASSWORD', '新密码长度至少为 8 位')
+    }
+
+    const nextHash = passwordChanged
+      ? await bcrypt.hash(input.newPassword!, 12)
+      : String(user.password_hash)
+
+    this.db.run('UPDATE users SET username = ?, password_hash = ?, updated_at = ? WHERE id = ?', [
+      nextUsername,
+      nextHash,
       nowIso(),
       userId
     ])
-    this.db.run('DELETE FROM sessions WHERE user_id = ?', [userId])
-    return true
+    this.deleteAllSessionsForUser(userId)
+    return {
+      id: userId,
+      username: nextUsername
+    }
   }
 
-  createSession(userId: string): string {
+  deleteAllSessionsForUser(userId: string): void {
+    this.db.run('DELETE FROM sessions WHERE user_id = ?', [userId])
+  }
+
+  createSession(userId: string, meta?: { ip?: string; userAgent?: string }): string {
+    this.maybeDeleteExpiredSessions()
     const token = randomToken()
     const now = new Date()
     const settings = this.getSettings()
     const expires = new Date(now.getTime() + settings.auth.sessionTtlDays * 24 * 60 * 60 * 1000)
     this.db.run(
-      'INSERT INTO sessions (id, token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
-      [newId('sess'), sha256(token), userId, expires.toISOString(), now.toISOString()]
+      'INSERT INTO sessions (id, token_hash, user_id, ip, user_agent, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        newId('sess'),
+        sha256(token),
+        userId,
+        meta?.ip ? meta.ip.slice(0, 128) : null,
+        meta?.userAgent ? meta.userAgent.slice(0, 512) : null,
+        expires.toISOString(),
+        now.toISOString()
+      ]
     )
     return token
   }
 
-  getSessionUser(token: string): { id: string } | null {
-    this.deleteExpiredSessions()
+  getSessionUser(token: string): AuthUser | null {
     const row = this.db.get<Row>(
-      'SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ? LIMIT 1',
+      `SELECT u.id AS user_id, u.username AS username
+       FROM sessions s
+       INNER JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.expires_at > ?
+       LIMIT 1`,
       [sha256(token), nowIso()]
     )
     if (!row) return null
-    return { id: String(row.user_id) }
+    return {
+      id: String(row.user_id),
+      username: String(row.username || this.config.adminUsername)
+    }
   }
 
   deleteSession(token: string): void {
@@ -185,7 +308,13 @@ export class Store {
   }
 
   deleteExpiredSessions(): void {
+    this.lastSessionCleanupAt = Date.now()
     this.db.run('DELETE FROM sessions WHERE expires_at <= ?', [nowIso()])
+  }
+
+  private maybeDeleteExpiredSessions(): void {
+    if (Date.now() - this.lastSessionCleanupAt < 10 * 60 * 1000) return
+    this.deleteExpiredSessions()
   }
 
   ensureSettings(): void {
@@ -446,16 +575,25 @@ export class Store {
 
   patchSettings(patch: Record<string, unknown>): AppSettings {
     const current = this.getSettings()
-    const next = deepMerge(current as unknown as Record<string, unknown>, patch) as unknown as AppSettings
-    if (patch.telegram && typeof patch.telegram === 'object') {
-      const telegramPatch = patch.telegram as Record<string, unknown>
+    const cleaned = sanitizePlainObject(patch) as Record<string, unknown>
+    const filtered: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(cleaned)) {
+      if (ALLOWED_SETTINGS_KEYS.has(key)) {
+        filtered[key] = value
+      }
+    }
+    const next = deepMerge(current as unknown as Record<string, unknown>, filtered) as unknown as AppSettings
+    next.subToken = current.subToken
+    next.auth.sessionTtlDays = this.clampInt(next.auth.sessionTtlDays, 1, 90, current.auth.sessionTtlDays)
+    if (filtered.telegram && typeof filtered.telegram === 'object') {
+      const telegramPatch = filtered.telegram as Record<string, unknown>
       if (!('botToken' in telegramPatch) || telegramPatch.botToken == null || telegramPatch.botToken === '') {
         next.telegram.botToken = current.telegram.botToken
       }
       next.telegram.botTokenSet = Boolean(next.telegram.botToken)
     }
-    if (patch.github && typeof patch.github === 'object') {
-      const githubPatch = patch.github as Record<string, unknown>
+    if (filtered.github && typeof filtered.github === 'object') {
+      const githubPatch = filtered.github as Record<string, unknown>
       if (!('token' in githubPatch) || githubPatch.token == null || githubPatch.token === '') {
         next.github.token = current.github.token
       }
@@ -468,7 +606,7 @@ export class Store {
       next.github.discovery.concurrency = this.clampInt(next.github.discovery.concurrency, 1, 20, current.github.discovery.concurrency)
       next.github.tokenSet = Boolean(next.github.token)
     }
-    if (patch.unlockTest && typeof patch.unlockTest === 'object') {
+    if (filtered.unlockTest && typeof filtered.unlockTest === 'object') {
       next.unlockTest = {
         openai: this.cleanUrl(next.unlockTest.openai, current.unlockTest.openai),
         youtube: this.cleanUrl(next.unlockTest.youtube, current.unlockTest.youtube),
@@ -476,14 +614,14 @@ export class Store {
         disney: this.cleanUrl(next.unlockTest.disney, current.unlockTest.disney)
       }
     }
-    if (patch.probeTimeouts && typeof patch.probeTimeouts === 'object') {
+    if (filtered.probeTimeouts && typeof filtered.probeTimeouts === 'object') {
       next.probeTimeouts = {
         aliveMs: this.clampInt(next.probeTimeouts.aliveMs, 1000, 300000, current.probeTimeouts.aliveMs),
         speedMs: this.clampInt(next.probeTimeouts.speedMs, 1000, 300000, current.probeTimeouts.speedMs),
         unlockMs: this.clampInt(next.probeTimeouts.unlockMs, 1000, 300000, current.probeTimeouts.unlockMs)
       }
     }
-    if (patch.reusablePool && typeof patch.reusablePool === 'object') {
+    if (filtered.reusablePool && typeof filtered.reusablePool === 'object') {
       next.reusablePool.maxPoolSize = this.clampInt(
         next.reusablePool.maxPoolSize,
         100,
@@ -1682,6 +1820,564 @@ export class Store {
   getArtifactByPublicPath(publicPath: string): ArtifactEntity | null {
     const row = this.db.get<Row>('SELECT * FROM artifacts WHERE public_path = ?', [publicPath])
     return row ? this.mapArtifact(row) : null
+  }
+
+  // ==================== 订阅分发管理 ====================
+
+  listShares(): SubscriptionShareEntity[] {
+    return this.db
+      .all<Row>('SELECT * FROM subscription_shares ORDER BY created_at DESC')
+      .map((row) => this.mapShare(row))
+  }
+
+  getShare(id: string): SubscriptionShareEntity | null {
+    const row = this.db.get<Row>('SELECT * FROM subscription_shares WHERE id = ?', [id])
+    return row ? this.mapShare(row) : null
+  }
+
+  getShareByToken(token: string): SubscriptionShareEntity | null {
+    const row = this.db.get<Row>('SELECT * FROM subscription_shares WHERE token = ?', [token])
+    return row ? this.mapShare(row) : null
+  }
+
+  createShare(input: {
+    name: string
+    targetType: ShareTargetType
+    smartTemplate?: boolean
+    maxNodes?: number | null
+    enabled?: boolean
+    expiresAt?: string | null
+    maxAccessCount?: number | null
+    note?: string | null
+  }): SubscriptionShareEntity {
+    const id = newId('shr')
+    const token = randomToken()
+    const now = nowIso()
+    this.db.run(
+      `INSERT INTO subscription_shares
+       (id, name, token, target_type, smart_template, max_nodes, enabled, expires_at,
+        max_access_count, access_count, last_access_at, note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+      [
+        id,
+        input.name.trim(),
+        token,
+        input.targetType,
+        toIntBool(input.smartTemplate ?? true),
+        input.maxNodes ?? null,
+        toIntBool(input.enabled ?? true),
+        input.expiresAt ?? null,
+        input.maxAccessCount ?? null,
+        input.note?.trim() || null,
+        now,
+        now
+      ]
+    )
+    return this.getShare(id)!
+  }
+
+  updateShare(
+    id: string,
+    patch: {
+      name?: string
+      targetType?: ShareTargetType
+      smartTemplate?: boolean
+      maxNodes?: number | null
+      enabled?: boolean
+      expiresAt?: string | null
+      maxAccessCount?: number | null
+      note?: string | null
+    }
+  ): SubscriptionShareEntity | null {
+    const existing = this.getShare(id)
+    if (!existing) return null
+    this.db.run(
+      `UPDATE subscription_shares
+       SET name = ?,
+           target_type = ?,
+           smart_template = ?,
+           max_nodes = ?,
+           enabled = ?,
+           expires_at = ?,
+           max_access_count = ?,
+           note = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      [
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.targetType ?? existing.targetType,
+        toIntBool(patch.smartTemplate ?? existing.smartTemplate),
+        patch.maxNodes === undefined ? existing.maxNodes : patch.maxNodes,
+        toIntBool(patch.enabled ?? existing.enabled),
+        patch.expiresAt === undefined ? existing.expiresAt : patch.expiresAt,
+        patch.maxAccessCount === undefined ? existing.maxAccessCount : patch.maxAccessCount,
+        patch.note === undefined ? existing.note : (patch.note?.trim() || null),
+        nowIso(),
+        id
+      ]
+    )
+    return this.getShare(id)
+  }
+
+  rotateShareToken(id: string): SubscriptionShareEntity | null {
+    const existing = this.getShare(id)
+    if (!existing) return null
+    this.db.run(
+      'UPDATE subscription_shares SET token = ?, updated_at = ? WHERE id = ?',
+      [randomToken(), nowIso(), id]
+    )
+    return this.getShare(id)
+  }
+
+  deleteShare(id: string): boolean {
+    const existing = this.getShare(id)
+    if (!existing) return false
+    this.db.run('DELETE FROM subscription_shares WHERE id = ?', [id])
+    return true
+  }
+
+  recordShareAccess(id: string): void {
+    const now = nowIso()
+    this.db.run(
+      'UPDATE subscription_shares SET access_count = access_count + 1, last_access_at = ?, updated_at = ? WHERE id = ?',
+      [now, now, id]
+    )
+  }
+
+  private computeShareStatus(row: {
+    enabled: boolean
+    expiresAt: string | null
+    maxAccessCount: number | null
+    accessCount: number
+  }): ShareStatus {
+    if (!row.enabled) return 'disabled'
+    if (row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()) return 'expired'
+    if (row.maxAccessCount != null && row.maxAccessCount > 0 && row.accessCount >= row.maxAccessCount) {
+      return 'exhausted'
+    }
+    return 'active'
+  }
+
+  private mapShare(row: Row): SubscriptionShareEntity {
+    const token = String(row.token)
+    const enabled = fromIntBool(row.enabled)
+    const expiresAt = row.expires_at == null ? null : String(row.expires_at)
+    const maxAccessCount = row.max_access_count == null ? null : Number(row.max_access_count)
+    const accessCount = Number(row.access_count ?? 0)
+    const publicBaseUrl = this.getSettings().publicBaseUrl.replace(/\/+$/, '')
+    const clashPath = `/share/${token}/clash.yaml`
+    const v2rayPath = `/share/${token}/v2ray.txt`
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      token,
+      targetType: String(row.target_type) as ShareTargetType,
+      smartTemplate: fromIntBool(row.smart_template),
+      maxNodes: row.max_nodes == null ? null : Number(row.max_nodes),
+      enabled,
+      expiresAt,
+      maxAccessCount,
+      accessCount,
+      lastAccessAt: row.last_access_at == null ? null : String(row.last_access_at),
+      note: row.note == null ? null : String(row.note),
+      status: this.computeShareStatus({ enabled, expiresAt, maxAccessCount, accessCount }),
+      clashPath,
+      v2rayPath,
+      clashUrl: publicBaseUrl ? `${publicBaseUrl}${clashPath}` : clashPath,
+      v2rayUrl: publicBaseUrl ? `${publicBaseUrl}${v2rayPath}` : v2rayPath,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    }
+  }
+
+  // ==================== 一键备份与导入 ====================
+
+  exportBackup(options: { includeSecrets?: boolean; includeAliveNodes?: boolean } = {}): BackupPayload {
+    const includeSecrets = Boolean(options.includeSecrets)
+    const includeAliveNodes = Boolean(options.includeAliveNodes)
+    const rawSettings = this.getSettings()
+    const exportedSettings: Partial<AppSettings> = includeSecrets
+      ? structuredClone(rawSettings)
+      : {
+          ...structuredClone(rawSettings),
+          subToken: '',
+          telegram: {
+            ...structuredClone(rawSettings.telegram),
+            botToken: '',
+            botTokenSet: false
+          },
+          github: {
+            ...structuredClone(rawSettings.github),
+            token: '',
+            tokenSet: false
+          }
+        }
+
+    const sources = this.db
+      .all<Row>('SELECT * FROM subscription_sources ORDER BY created_at DESC')
+      .map((row) => this.mapSource(row))
+
+    const shares = this.db
+      .all<Row>('SELECT * FROM subscription_shares ORDER BY created_at DESC')
+      .map((row) => ({
+        id: String(row.id),
+        name: String(row.name),
+        token: String(row.token),
+        targetType: String(row.target_type) as ShareTargetType,
+        smartTemplate: fromIntBool(row.smart_template),
+        maxNodes: row.max_nodes == null ? null : Number(row.max_nodes),
+        enabled: fromIntBool(row.enabled),
+        expiresAt: row.expires_at == null ? null : String(row.expires_at),
+        maxAccessCount: row.max_access_count == null ? null : Number(row.max_access_count),
+        accessCount: Number(row.access_count ?? 0),
+        lastAccessAt: row.last_access_at == null ? null : String(row.last_access_at),
+        note: row.note == null ? null : String(row.note),
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at)
+      }))
+
+    const reusablePool = this.db
+      .all<PoolRow>('SELECT * FROM node_pool ORDER BY quality_score DESC, updated_at DESC')
+      .map((row) => ({
+        id: String(row.id),
+        fingerprint: String(row.fingerprint),
+        node: this.plainNode(safeJsonParse<NodeEntity>(String(row.node_json ?? '{}'), this.emptyNodeEntity())),
+        qualityScore: Number(row.quality_score ?? 0),
+        successStreak: Number(row.success_streak ?? 0),
+        failStreak: Number(row.fail_streak ?? 0),
+        aliveFailStreak: Number(row.alive_fail_streak ?? 0),
+        speedFailStreak: Number(row.speed_fail_streak ?? 0),
+        latencyFailStreak: Number(row.latency_fail_streak ?? 0),
+        keepForReprobe: fromIntBool(row.keep_for_reprobe),
+        poolReason: row.pool_reason == null ? null : String(row.pool_reason),
+        nextRecheckAt: row.next_recheck_at == null ? null : String(row.next_recheck_at),
+        lastPoolAt: row.last_pool_at == null ? null : String(row.last_pool_at),
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at)
+      }))
+
+    const aliveNodes = includeAliveNodes
+      ? this.db.all<Row>('SELECT * FROM nodes WHERE alive = 1 ORDER BY latency_ms ASC, created_at DESC').map((row) => this.mapNode(row))
+      : undefined
+
+    return {
+      schemaVersion: 1,
+      exportedAt: nowIso(),
+      app: 'proxynest',
+      includesSecrets: includeSecrets,
+      includesAliveNodes: includeAliveNodes,
+      settings: exportedSettings,
+      sources,
+      shares,
+      reusablePool,
+      ...(includeAliveNodes ? { aliveNodes } : {})
+    }
+  }
+
+  importBackup(
+    payload: BackupPayload,
+    options: { mode: 'merge' | 'replace'; sections: BackupImportSection[] }
+  ): BackupImportResult {
+    const mode = options.mode === 'replace' ? 'replace' : 'merge'
+    const sectionSet = new Set<BackupImportSection>(options.sections)
+    const applied = {
+      settings: false,
+      sources: 0,
+      shares: 0,
+      reusablePool: 0,
+      aliveNodes: 0
+    }
+    const now = nowIso()
+
+    this.db.transaction(() => {
+      if (sectionSet.has('settings') && payload.settings && typeof payload.settings === 'object') {
+        const current = this.getSettings()
+        const sanitized = sanitizePlainObject(payload.settings) as Record<string, unknown>
+        const filtered: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(sanitized)) {
+          if (ALLOWED_SETTINGS_KEYS.has(key) || (payload.includesSecrets && key === 'subToken')) {
+            filtered[key] = value
+          }
+        }
+        const merged = this.normalizeSettings(
+          deepMerge(current as unknown as Record<string, unknown>, filtered) as unknown as AppSettings
+        )
+        merged.auth.sessionTtlDays = this.clampInt(merged.auth.sessionTtlDays, 1, 90, current.auth.sessionTtlDays)
+        if (!payload.includesSecrets) {
+          merged.subToken = current.subToken
+          merged.telegram.botToken = current.telegram.botToken
+          merged.telegram.botTokenSet = Boolean(current.telegram.botToken)
+          merged.github.token = current.github.token
+          merged.github.tokenSet = Boolean(current.github.token)
+        } else {
+          if (!merged.subToken || !String(merged.subToken).trim()) {
+            merged.subToken = current.subToken
+          }
+          if (!merged.telegram.botToken) {
+            merged.telegram.botToken = current.telegram.botToken
+          }
+          merged.telegram.botTokenSet = Boolean(merged.telegram.botToken)
+          if (!merged.github.token) {
+            merged.github.token = current.github.token
+          }
+          merged.github.tokenSet = Boolean(merged.github.token)
+        }
+        this.db.run(
+          `INSERT INTO settings (key, value_json, updated_at)
+           VALUES ('app', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+          [JSON.stringify(merged), now],
+          false
+        )
+        applied.settings = true
+      }
+
+      if (sectionSet.has('sources') && Array.isArray(payload.sources)) {
+        if (mode === 'replace') {
+          this.db.run('DELETE FROM subscription_sources', [], false)
+        }
+        for (const src of payload.sources) {
+          if (!src || typeof src.url !== 'string' || !src.url.trim()) continue
+          const url = src.url.trim()
+          const id = src.id && String(src.id).trim() ? String(src.id).trim() : newId('sub')
+          this.db.run(
+            `INSERT INTO subscription_sources
+             (id, name, url, original_url, enabled, valid, last_fetch_at, last_error, last_success_at,
+              failed_fetch_count, auto_delete_failed_fetches, discovered_by, content_signature, node_count, type_summary_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(url) DO UPDATE SET
+               name = excluded.name,
+               original_url = excluded.original_url,
+               enabled = excluded.enabled,
+               valid = excluded.valid,
+               last_fetch_at = excluded.last_fetch_at,
+               last_error = excluded.last_error,
+               last_success_at = excluded.last_success_at,
+               failed_fetch_count = excluded.failed_fetch_count,
+               auto_delete_failed_fetches = excluded.auto_delete_failed_fetches,
+               discovered_by = excluded.discovered_by,
+               content_signature = excluded.content_signature,
+               node_count = excluded.node_count,
+               type_summary_json = excluded.type_summary_json,
+               updated_at = excluded.updated_at`,
+            [
+              id,
+              src.name ?? null,
+              url,
+              src.originalUrl ?? null,
+              toIntBool(src.enabled ?? true),
+              toIntBool(src.valid ?? false),
+              src.lastFetchAt ?? null,
+              src.lastError ?? null,
+              src.lastSuccessAt ?? null,
+              Number.isFinite(Number(src.failedFetchCount)) ? Number(src.failedFetchCount) : 0,
+              src.autoDeleteFailedFetches ?? null,
+              src.discoveredBy ?? null,
+              src.contentSignature ?? null,
+              Number.isFinite(Number(src.nodeCount)) ? Number(src.nodeCount) : 0,
+              JSON.stringify(src.typeSummary ?? {}),
+              src.createdAt || now,
+              src.updatedAt || now
+            ],
+            false
+          )
+          applied.sources += 1
+        }
+      }
+
+      if (sectionSet.has('shares') && Array.isArray(payload.shares)) {
+        if (mode === 'replace') {
+          this.db.run('DELETE FROM subscription_shares', [], false)
+        }
+        for (const share of payload.shares) {
+          if (!share || !share.name || !share.token || !share.targetType) continue
+          const id = share.id && String(share.id).trim() ? String(share.id).trim() : newId('shr')
+          const token = String(share.token).trim()
+          this.db.run(
+            `INSERT INTO subscription_shares
+             (id, name, token, target_type, smart_template, max_nodes, enabled, expires_at,
+              max_access_count, access_count, last_access_at, note, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(token) DO UPDATE SET
+               name = excluded.name,
+               target_type = excluded.target_type,
+               smart_template = excluded.smart_template,
+               max_nodes = excluded.max_nodes,
+               enabled = excluded.enabled,
+               expires_at = excluded.expires_at,
+               max_access_count = excluded.max_access_count,
+               access_count = excluded.access_count,
+               last_access_at = excluded.last_access_at,
+               note = excluded.note,
+               updated_at = excluded.updated_at`,
+            [
+              id,
+              String(share.name).trim(),
+              token,
+              String(share.targetType),
+              toIntBool(share.smartTemplate ?? true),
+              share.maxNodes ?? null,
+              toIntBool(share.enabled ?? true),
+              share.expiresAt ?? null,
+              share.maxAccessCount ?? null,
+              Number.isFinite(Number(share.accessCount)) ? Number(share.accessCount) : 0,
+              share.lastAccessAt ?? null,
+              share.note ?? null,
+              share.createdAt || now,
+              share.updatedAt || now
+            ],
+            false
+          )
+          applied.shares += 1
+        }
+      }
+
+      if (sectionSet.has('reusablePool') && Array.isArray(payload.reusablePool)) {
+        if (mode === 'replace') {
+          this.db.run('DELETE FROM node_pool', [], false)
+        }
+        for (const item of payload.reusablePool) {
+          if (!item || !item.fingerprint || !item.node) continue
+          const plain = this.plainNode(item.node)
+          const id = item.id && String(item.id).trim() ? String(item.id).trim() : newId('pool')
+          this.db.run(
+            `INSERT INTO node_pool
+             (id, fingerprint, node_json, quality_score, success_streak, fail_streak,
+              alive_fail_streak, speed_fail_streak, latency_fail_streak,
+              keep_for_reprobe, pool_reason, last_pool_at, next_recheck_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(fingerprint) DO UPDATE SET
+               node_json = excluded.node_json,
+               quality_score = excluded.quality_score,
+               success_streak = excluded.success_streak,
+               fail_streak = excluded.fail_streak,
+               alive_fail_streak = excluded.alive_fail_streak,
+               speed_fail_streak = excluded.speed_fail_streak,
+               latency_fail_streak = excluded.latency_fail_streak,
+               keep_for_reprobe = excluded.keep_for_reprobe,
+               pool_reason = excluded.pool_reason,
+               last_pool_at = excluded.last_pool_at,
+               next_recheck_at = excluded.next_recheck_at,
+               updated_at = excluded.updated_at`,
+            [
+              id,
+              String(item.fingerprint),
+              JSON.stringify(plain),
+              Number(item.qualityScore ?? 0),
+              Number(item.successStreak ?? 0),
+              Number(item.failStreak ?? 0),
+              Number(item.aliveFailStreak ?? 0),
+              Number(item.speedFailStreak ?? 0),
+              Number(item.latencyFailStreak ?? 0),
+              toIntBool(item.keepForReprobe ?? true),
+              item.poolReason ?? null,
+              item.lastPoolAt ?? now,
+              item.nextRecheckAt ?? null,
+              item.createdAt || now,
+              item.updatedAt || now
+            ],
+            false
+          )
+          applied.reusablePool += 1
+        }
+      }
+
+      if (sectionSet.has('aliveNodes') && Array.isArray(payload.aliveNodes)) {
+        if (mode === 'replace') {
+          this.db.run('DELETE FROM nodes', [], false)
+        }
+        const existingByFp = new Map<string, string>()
+        if (mode === 'merge') {
+          for (const row of this.db.all<Row>('SELECT id, fingerprint FROM nodes')) {
+            existingByFp.set(String(row.fingerprint), String(row.id))
+          }
+        }
+        for (const node of payload.aliveNodes) {
+          if (!node || !node.fingerprint || !node.server || !node.port) continue
+          const existingId = existingByFp.get(node.fingerprint)
+          const id = existingId ?? (node.id && String(node.id).trim() ? String(node.id).trim() : newId('node'))
+          if (existingId) {
+            this.db.run(
+              `UPDATE nodes
+               SET source_ids_json = ?, protocol = ?, original_name = ?, display_name = ?,
+                   raw_uri = ?, clash_json = ?, server = ?, port = ?, country_code = ?,
+                   country_name = ?, exit_ip = ?, alive = ?, latency_ms = ?, speed_bps = ?,
+                   speed_qualified = ?, security_json = ?, unlock_json = ?, duplicate_group = ?,
+                   last_tested_at = ?, updated_at = ?
+               WHERE id = ?`,
+              [
+                JSON.stringify(node.sourceIds ?? []),
+                String(node.protocol ?? 'unknown'),
+                String(node.originalName ?? ''),
+                String(node.displayName ?? ''),
+                node.rawUri ?? null,
+                node.clash ? JSON.stringify(node.clash) : null,
+                String(node.server),
+                Number(node.port),
+                node.countryCode ?? null,
+                node.countryName ?? null,
+                node.exitIp ?? null,
+                toIntBool(Boolean(node.alive)),
+                node.latencyMs ?? null,
+                node.speedBps ?? null,
+                toIntBool(Boolean(node.speedQualified)),
+                JSON.stringify(node.security ?? { risk: 'unknown', checkedAt: '' }),
+                JSON.stringify(node.unlock ?? {}),
+                node.duplicateGroup ?? null,
+                node.lastTestedAt ?? null,
+                node.updatedAt || now,
+                id
+              ],
+              false
+            )
+          } else {
+            this.db.run(
+              `INSERT INTO nodes
+               (id, fingerprint, source_ids_json, protocol, original_name, display_name, raw_uri, clash_json,
+                server, port, country_code, country_name, exit_ip, alive, latency_ms, speed_bps,
+                speed_qualified, security_json, unlock_json, duplicate_group, last_tested_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                id,
+                String(node.fingerprint),
+                JSON.stringify(node.sourceIds ?? []),
+                String(node.protocol ?? 'unknown'),
+                String(node.originalName ?? ''),
+                String(node.displayName ?? ''),
+                node.rawUri ?? null,
+                node.clash ? JSON.stringify(node.clash) : null,
+                String(node.server),
+                Number(node.port),
+                node.countryCode ?? null,
+                node.countryName ?? null,
+                node.exitIp ?? null,
+                toIntBool(Boolean(node.alive)),
+                node.latencyMs ?? null,
+                node.speedBps ?? null,
+                toIntBool(Boolean(node.speedQualified)),
+                JSON.stringify(node.security ?? { risk: 'unknown', checkedAt: '' }),
+                JSON.stringify(node.unlock ?? {}),
+                node.duplicateGroup ?? null,
+                node.lastTestedAt ?? null,
+                node.createdAt || now,
+                node.updatedAt || now
+              ],
+              false
+            )
+            existingByFp.set(node.fingerprint, id)
+          }
+          applied.aliveNodes += 1
+        }
+      }
+    })
+
+    // 事务结束后立即落盘，避免进程异常退出丢失导入数据
+    this.db.persist()
+
+    return {
+      mode,
+      applied
+    }
   }
 
   dashboardSummary(): Record<string, unknown> {

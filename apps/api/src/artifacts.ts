@@ -3,7 +3,8 @@ import path from 'node:path'
 import type { AppConfig } from './config'
 import { exportClashSubscription, exportV2raySubscription } from './codec'
 import { countryNameFromCode, inferCountryFromText } from './geoip'
-import type { NodeEntity, UnlockPlatform } from './types'
+import { timingSafeStringEqual } from './security'
+import type { NodeEntity, ShareTargetType, UnlockPlatform } from './types'
 import type { Store } from './store'
 
 const platformTitles: Record<UnlockPlatform, string> = {
@@ -40,14 +41,51 @@ export class ArtifactService {
     this.generatePair('country-backup', '国家备用节点', this.pickCountryBackup(alive, perCountry))
   }
 
+  getNodesForTarget(target: ShareTargetType, maxNodes?: number | null, perCountry = 2): NodeEntity[] {
+    let nodes: NodeEntity[]
+    if (target === 'reusable') {
+      nodes = this.store.getReusableNodes()
+    } else {
+      const all = this.store.getExportNodes()
+      const exportable = all.filter((node) => (node.security?.risk ?? 'unknown') !== 'suspicious')
+      const alive = exportable
+        .filter((node) => node.alive)
+        .sort((a, b) => this.score(b) - this.score(a) || (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999))
+      if (target === 'alive') {
+        nodes = alive
+      } else if (target === 'speed') {
+        nodes = exportable
+          .filter((node) => node.speedQualified)
+          .sort((a, b) => (b.speedBps ?? 0) - (a.speedBps ?? 0) || (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999))
+      } else if (target === 'country_backup') {
+        nodes = this.pickCountryBackup(alive, perCountry)
+      } else {
+        const platform = target.replace(/^platform_/, '') as UnlockPlatform
+        nodes = alive.filter((node) => node.unlock[platform]?.available)
+      }
+    }
+    if (maxNodes != null && Number.isFinite(maxNodes) && maxNodes > 0) {
+      return nodes.slice(0, Math.floor(maxNodes))
+    }
+    return nodes
+  }
+
   readPublicArtifact(token: string, wildcardPath: string): { filePath: string; contentType: string } | null {
     const settings = this.store.getSettings()
-    if (token !== settings.subToken) return null
+    if (!token || !settings.subToken || !timingSafeStringEqual(token, settings.subToken)) return null
     const cleanPath = wildcardPath.replace(/^\/+/, '')
-    const artifact = this.store.getArtifactByPublicPath(`/sub/${token}/${cleanPath}`)
-    if (!artifact || !fs.existsSync(artifact.filePath)) return null
+    if (!cleanPath || cleanPath.includes('..') || cleanPath.includes('\0') || cleanPath.includes('\\')) {
+      return null
+    }
+    const artifact = this.store.getArtifactByPublicPath(`/sub/${settings.subToken}/${cleanPath}`)
+    if (!artifact) return null
+    const artifactsRoot = path.resolve(this.config.artifactsDir)
+    const resolvedFile = path.resolve(artifact.filePath)
+    if (!resolvedFile.startsWith(`${artifactsRoot}${path.sep}`) || !fs.existsSync(resolvedFile)) {
+      return null
+    }
     return {
-      filePath: artifact.filePath,
+      filePath: resolvedFile,
       contentType: artifact.format === 'clash' ? 'application/yaml; charset=utf-8' : 'text/plain; charset=utf-8'
     }
   }

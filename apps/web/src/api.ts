@@ -2,6 +2,10 @@ import type {
   ApiResponse,
   AppSettings,
   ArtifactEntity,
+  AuthUser,
+  BackupImportResult,
+  BackupImportSection,
+  BackupPayload,
   DashboardSummary,
   DedupeMode,
   FullRunParams,
@@ -10,7 +14,9 @@ import type {
   NodeEntity,
   PageResult,
   ReusableNodeEntity,
+  ShareTargetType,
   SourceEntity,
+  SubscriptionShareEntity,
   TestRunEntity
 } from './types'
 
@@ -87,19 +93,94 @@ class ApiClient {
   }
 
   auth = {
-    login: (password: string) =>
-      this.request<{ user: { id: string } }>('/api/auth/login', {
+    login: (username: string, password: string) =>
+      this.request<{ user: AuthUser }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ password })
+        body: JSON.stringify({ username, password })
       }),
     logout: () =>
       this.request<boolean>('/api/auth/logout', { method: 'POST' }),
+    logoutAll: () =>
+      this.request<boolean>('/api/auth/logout-all', { method: 'POST' }),
     me: () =>
-      this.request<{ user: { id: string } }>('/api/auth/me'),
+      this.request<{ user: AuthUser }>('/api/auth/me'),
+    updateAccount: (payload: { oldPassword: string; newUsername?: string; newPassword?: string }) =>
+      this.request<{ user: AuthUser }>('/api/auth/account', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
     changePassword: (oldPassword: string, newPassword: string) =>
       this.request<boolean>('/api/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ oldPassword, newPassword })
+      })
+  }
+
+  shares = {
+    list: () =>
+      this.request<{ items: SubscriptionShareEntity[] }>('/api/shares'),
+    create: (input: {
+      name: string
+      targetType: ShareTargetType
+      smartTemplate?: boolean
+      maxNodes?: number | null
+      enabled?: boolean
+      expiresAt?: string | null
+      maxAccessCount?: number | null
+      note?: string | null
+    }) =>
+      this.request<SubscriptionShareEntity>('/api/shares', {
+        method: 'POST',
+        body: JSON.stringify(input)
+      }),
+    update: (
+      id: string,
+      patch: {
+        name?: string
+        targetType?: ShareTargetType
+        smartTemplate?: boolean
+        maxNodes?: number | null
+        enabled?: boolean
+        expiresAt?: string | null
+        maxAccessCount?: number | null
+        note?: string | null
+      }
+    ) =>
+      this.request<SubscriptionShareEntity>(`/api/shares/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      }),
+    rotate: (id: string) =>
+      this.request<SubscriptionShareEntity>(`/api/shares/${id}/rotate`, { method: 'POST' }),
+    delete: (id: string) =>
+      this.request<boolean>(`/api/shares/${id}`, { method: 'DELETE' })
+  }
+
+  backup = {
+    exportFile: async (options: { includeSecrets: boolean; includeAliveNodes: boolean }): Promise<{ blob: Blob; filename: string }> => {
+      const query = new URLSearchParams({
+        includeSecrets: String(options.includeSecrets),
+        includeAliveNodes: String(options.includeAliveNodes)
+      })
+      const res = await this.fetchWithLocalFallback(`/api/backup/export?${query}`, { method: 'GET' })
+      if (res.status === 401) {
+        window.location.href = '/login'
+        throw new Error('Unauthorized')
+      }
+      if (!res.ok) {
+        const text = await res.text()
+        throw new Error(text || `导出失败 (${res.status})`)
+      }
+      const disposition = res.headers.get('Content-Disposition') || ''
+      const matched = /filename="([^"]+)"/i.exec(disposition)
+      const filename = matched?.[1] || `proxynest-backup.json`
+      const blob = await res.blob()
+      return { blob, filename }
+    },
+    importData: (payload: BackupPayload, mode: 'merge' | 'replace', sections: BackupImportSection[]) =>
+      this.request<BackupImportResult>('/api/backup/import', {
+        method: 'POST',
+        body: JSON.stringify({ payload, mode, sections })
       })
   }
 

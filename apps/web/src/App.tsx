@@ -8,6 +8,7 @@ import { SubscriptionsPage } from './pages/SubscriptionsPage'
 import { NodesPage } from './pages/NodesPage'
 import { TasksPage } from './pages/TasksPage'
 import { ArtifactsPage } from './pages/ArtifactsPage'
+import { SharesPage } from './pages/SharesPage'
 import { ReusableNodesPage } from './pages/ReusableNodesPage'
 import { SettingsPage } from './pages/SettingsPage'
 
@@ -46,6 +47,7 @@ export function App() {
             <Route path="reusable-nodes" element={<ReusableNodesPage />} />
             <Route path="tasks" element={<TasksPage />} />
             <Route path="artifacts" element={<ArtifactsPage />} />
+            <Route path="shares" element={<SharesPage />} />
             <Route path="settings" element={<SettingsPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />

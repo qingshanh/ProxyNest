@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { Download, LogOut, ShieldAlert, ShieldCheck, Upload } from 'lucide-react'
 import { api } from '../api'
-import type { AppSettings, ScheduledRunType } from '../types'
+import { useAuth } from '../auth'
+import type { AppSettings, BackupImportSection, BackupPayload, ScheduledRunType } from '../types'
 
 type ScheduleTaskForm = {
   id: string
@@ -29,14 +31,33 @@ const dedupeDescriptions: Record<string, string> = {
 }
 
 export function SettingsPage() {
+  const { user, logout } = useAuth()
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState<{ type: string; text: string } | null>(null)
 
+  const [newUsername, setNewUsername] = useState('')
   const [oldPassword, setOldPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [changingPwd, setChangingPwd] = useState(false)
+  const [loggingOutAll, setLoggingOutAll] = useState(false)
+
+  const [backupIncludeSecrets, setBackupIncludeSecrets] = useState(false)
+  const [backupIncludeAliveNodes, setBackupIncludeAliveNodes] = useState(true)
+  const [exportingBackup, setExportingBackup] = useState(false)
+  const [importingBackup, setImportingBackup] = useState(false)
+  const [backupPreview, setBackupPreview] = useState<BackupPayload | null>(null)
+  const [backupFilename, setBackupFilename] = useState('')
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
+  const [importSections, setImportSections] = useState<Record<BackupImportSection, boolean>>({
+    settings: true,
+    sources: true,
+    shares: true,
+    reusablePool: true,
+    aliveNodes: true
+  })
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const [telegramBotToken, setTelegramBotToken] = useState('')
   const [telegramChatId, setTelegramChatId] = useState('')
@@ -149,17 +170,114 @@ export function SettingsPage() {
     setTimeout(() => setMessage(null), 3000)
   }
 
-  const handleChangePassword = async (e: React.FormEvent) => {
+  const handleUpdateAccount = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!oldPassword || newPassword.length < 6) { showMsg('error', '新密码至少 6 位'); return }
+    const trimmedUser = newUsername.trim()
+    if (!oldPassword) { showMsg('error', '请输入当前密码以验证身份'); return }
+    if (!trimmedUser && !newPassword) { showMsg('error', '请填写新用户名或新密码'); return }
+    if (newPassword && newPassword.length < 8) { showMsg('error', '新密码至少 8 位'); return }
     setChangingPwd(true)
     try {
-      await api.auth.changePassword(oldPassword, newPassword)
-      setOldPassword(''); setNewPassword('')
-      showMsg('success', '密码修改成功，请重新登录')
-      setTimeout(() => { window.location.href = '/login' }, 1500)
+      await api.auth.updateAccount({
+        oldPassword,
+        newUsername: trimmedUser || undefined,
+        newPassword: newPassword || undefined
+      })
+      setOldPassword(''); setNewPassword(''); setNewUsername('')
+      showMsg('success', '账号信息已更新，所有旧会话已失效，请重新登录')
+      setTimeout(() => { window.location.href = '/login' }, 1400)
     } catch (err) { showMsg('error', err instanceof Error ? err.message : '修改失败') }
     finally { setChangingPwd(false) }
+  }
+
+  const handleLogoutAll = async () => {
+    if (!confirm('确定注销所有已登录设备的会话？当前设备也将退出登录。')) return
+    setLoggingOutAll(true)
+    try {
+      await api.auth.logoutAll()
+      await logout()
+      window.location.href = '/login'
+    } catch (err) { showMsg('error', err instanceof Error ? err.message : '操作失败') }
+    finally { setLoggingOutAll(false) }
+  }
+
+  const handleExportBackup = async () => {
+    setExportingBackup(true)
+    try {
+      const { blob, filename } = await api.backup.exportFile({
+        includeSecrets: backupIncludeSecrets,
+        includeAliveNodes: backupIncludeAliveNodes
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      showMsg('success', `备份已导出：${filename}`)
+    } catch (err) {
+      showMsg('error', err instanceof Error ? err.message : '导出备份失败')
+    } finally {
+      setExportingBackup(false)
+    }
+  }
+
+  const handleBackupFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    try {
+      const raw = await file.text()
+      const parsed = JSON.parse(raw) as BackupPayload
+      if (parsed.app !== 'proxynest' || parsed.schemaVersion !== 1) {
+        throw new Error('不是有效的 ProxyNest v1 备份文件')
+      }
+      setBackupPreview(parsed)
+      setBackupFilename(file.name)
+      setImportSections({
+        settings: Boolean(parsed.settings),
+        sources: Array.isArray(parsed.sources) && parsed.sources.length > 0,
+        shares: Array.isArray(parsed.shares) && parsed.shares.length > 0,
+        reusablePool: Array.isArray(parsed.reusablePool) && parsed.reusablePool.length > 0,
+        aliveNodes: Array.isArray(parsed.aliveNodes) && parsed.aliveNodes.length > 0
+      })
+    } catch (err) {
+      setBackupPreview(null)
+      setBackupFilename('')
+      showMsg('error', err instanceof Error ? err.message : '解析备份文件失败')
+    } finally {
+      e.target.value = ''
+    }
+  }
+
+  const handleImportBackup = async () => {
+    if (!backupPreview) return
+    const selected = (Object.entries(importSections) as Array<[BackupImportSection, boolean]>)
+      .filter(([, enabled]) => enabled)
+      .map(([key]) => key)
+    if (selected.length === 0) {
+      showMsg('error', '请至少选择一个要导入的模块')
+      return
+    }
+    if (importMode === 'replace' && !confirm('覆盖恢复将清空所选模块的现有数据再写入备份内容，确定继续？')) {
+      return
+    }
+    setImportingBackup(true)
+    try {
+      const res = await api.backup.importData(backupPreview, importMode, selected)
+      showMsg(
+        'success',
+        `导入成功：设置 ${res.applied.settings ? '已更新' : '跳过'}，订阅源 ${res.applied.sources}，分发 ${res.applied.shares}，优质节点 ${res.applied.reusablePool}，活跃节点 ${res.applied.aliveNodes}`
+      )
+      setBackupPreview(null)
+      setBackupFilename('')
+      await fetch()
+    } catch (err) {
+      showMsg('error', err instanceof Error ? err.message : '导入备份失败')
+    } finally {
+      setImportingBackup(false)
+    }
   }
 
   const saveConcurrency = async () => {
@@ -262,24 +380,153 @@ export function SettingsPage() {
 
       <div style={{ display: 'grid', gap: 20, maxWidth: 900 }}>
 
-        {/* Password */}
+        {/* Account & Security */}
         <div className="card">
-          <div className="card-header">修改密码</div>
-          <form onSubmit={handleChangePassword}>
-            <div className="form-row" style={{ alignItems: 'flex-end' }}>
+          <div className="card-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <ShieldCheck size={17} style={{ color: 'var(--c-primary)' }} />
+              账号与安全
+            </span>
+            <span style={{ fontSize: '.82em', fontWeight: 500, color: 'var(--c-text-dim)' }}>
+              当前登录账号：<strong style={{ color: 'var(--c-text)' }}>{user?.username || 'admin'}</strong>
+            </span>
+          </div>
+
+          {user?.defaultPasswordWarning && (
+            <div className="alert alert-error" style={{ marginBottom: 14, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <ShieldAlert size={16} style={{ flexShrink: 0 }} />
+              <span>检测到您仍在使用默认弱密码，请立即修改管理员密码以确保面板安全。</span>
+            </div>
+          )}
+
+          <form onSubmit={handleUpdateAccount}>
+            <div className="grid-3" style={{ alignItems: 'flex-end' }}>
               <div className="form-group">
-                <label>旧密码</label>
-                <input type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
+                <label>当前密码 *</label>
+                <input type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} placeholder="必填，用于校验身份" />
               </div>
               <div className="form-group">
-                <label>新密码 (至少6位)</label>
-                <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+                <label>新用户名 (留空不改)</label>
+                <input type="text" value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder={user?.username || 'admin'} />
               </div>
-              <button className="btn btn-primary" disabled={changingPwd} style={{ flexShrink: 0 }}>
-                {changingPwd ? '修改中...' : '修改'}
+              <div className="form-group">
+                <label>新密码 (至少 8 位，留空不改)</label>
+                <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="留空表示不修改密码" />
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+              <button className="btn btn-primary" disabled={changingPwd}>
+                {changingPwd ? '保存中...' : '更新账号信息'}
+              </button>
+              <button type="button" className="btn btn-danger" onClick={handleLogoutAll} disabled={loggingOutAll}>
+                <LogOut size={14} />
+                {loggingOutAll ? '注销中...' : '注销所有设备会话'}
               </button>
             </div>
           </form>
+        </div>
+
+        {/* One-click Backup & Import */}
+        <div className="card">
+          <div className="card-header">一键备份与导入</div>
+          <div style={{ display: 'grid', gap: 16 }}>
+            <div style={{ padding: '14px 16px', borderRadius: 10, background: 'var(--c-surface-muted)', border: '1px solid var(--c-border)' }}>
+              <div style={{ fontWeight: 600, fontSize: '.95em', marginBottom: 8 }}>导出配置备份 (.json)</div>
+              <div style={{ fontSize: '.8em', color: 'var(--c-text-dim)', marginBottom: 10, lineHeight: 1.5 }}>
+                打包导出全部系统设置、订阅源管理、订阅分发链接与优质节点池数据（不包含账号密码哈希与会话）。
+              </div>
+              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 12, fontSize: '.88em' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={backupIncludeSecrets} onChange={(e) => setBackupIncludeSecrets(e.target.checked)} />
+                  包含敏感密钥 (主订阅 Token / Telegram / GitHub Token)
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={backupIncludeAliveNodes} onChange={(e) => setBackupIncludeAliveNodes(e.target.checked)} />
+                  包含当前活跃节点快照
+                </label>
+              </div>
+              <button type="button" className="btn btn-primary btn-sm" onClick={handleExportBackup} disabled={exportingBackup}>
+                <Download size={14} />
+                {exportingBackup ? '正在生成备份...' : '一键导出备份'}
+              </button>
+            </div>
+
+            <div style={{ padding: '14px 16px', borderRadius: 10, background: 'var(--c-surface-muted)', border: '1px solid var(--c-border)' }}>
+              <div style={{ fontWeight: 600, fontSize: '.95em', marginBottom: 8 }}>从备份文件导入恢复</div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleBackupFileChange}
+                style={{ display: 'none' }}
+              />
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={14} />
+                选择备份 JSON 文件
+              </button>
+
+              {backupPreview && (
+                <div style={{ marginTop: 14, display: 'grid', gap: 12 }}>
+                  <div style={{ fontSize: '.82em', color: 'var(--c-text-dim)', lineHeight: 1.6 }}>
+                    <div>已加载：<strong>{backupFilename}</strong></div>
+                    <div>导出时间：{new Date(backupPreview.exportedAt).toLocaleString('zh-CN')} · {backupPreview.includesSecrets ? '包含敏感密钥' : '已脱敏（导入后保留本地密钥）'}</div>
+                    <div>
+                      内容摘要：设置 {backupPreview.settings ? '有' : '无'} /
+                      订阅源 {Array.isArray(backupPreview.sources) ? backupPreview.sources.length : 0} /
+                      分发链接 {Array.isArray(backupPreview.shares) ? backupPreview.shares.length : 0} /
+                      优质节点 {Array.isArray(backupPreview.reusablePool) ? backupPreview.reusablePool.length : 0} /
+                      活跃节点 {Array.isArray(backupPreview.aliveNodes) ? backupPreview.aliveNodes.length : 0}
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: '.86em' }}>
+                    {([
+                      ['settings', '系统设置'],
+                      ['sources', '订阅源'],
+                      ['shares', '分发链接'],
+                      ['reusablePool', '优质节点池'],
+                      ['aliveNodes', '活跃节点快照']
+                    ] as Array<[BackupImportSection, string]>).map(([key, label]) => (
+                      <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={importSections[key]}
+                          onChange={(e) => setImportSections((prev) => ({ ...prev, [key]: e.target.checked }))}
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', fontSize: '.86em' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                      <input type="radio" name="importMode" checked={importMode === 'merge'} onChange={() => setImportMode('merge')} />
+                      合并导入（保留本地独有项）
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', color: importMode === 'replace' ? 'var(--c-danger)' : undefined }}>
+                      <input type="radio" name="importMode" checked={importMode === 'replace'} onChange={() => setImportMode('replace')} />
+                      覆盖恢复（清空所选模块后写入）
+                    </label>
+                  </div>
+
+                  {importMode === 'replace' && (
+                    <div className="alert alert-error" style={{ fontSize: '.82em' }}>
+                      警告：覆盖恢复模式会先删除所选模块中的全部本地记录，请确保已导出当前备份。
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={handleImportBackup} disabled={importingBackup}>
+                      {importingBackup ? '正在导入...' : '确认导入恢复'}
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setBackupPreview(null); setBackupFilename('') }}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Concurrency */}

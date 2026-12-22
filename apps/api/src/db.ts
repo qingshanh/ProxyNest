@@ -106,6 +106,7 @@ export class AppDb {
       `
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
+        username TEXT,
         password_hash TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -115,9 +116,30 @@ export class AppDb {
         id TEXT PRIMARY KEY,
         token_hash TEXT NOT NULL UNIQUE,
         user_id TEXT NOT NULL,
+        ip TEXT,
+        user_agent TEXT,
         expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS subscription_shares (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE,
+        target_type TEXT NOT NULL,
+        smart_template INTEGER NOT NULL DEFAULT 1,
+        max_nodes INTEGER,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        expires_at TEXT,
+        max_access_count INTEGER,
+        access_count INTEGER NOT NULL DEFAULT 0,
+        last_access_at TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_subscription_shares_token ON subscription_shares(token);
 
       CREATE TABLE IF NOT EXISTS subscription_sources (
         id TEXT PRIMARY KEY,
@@ -224,6 +246,10 @@ export class AppDb {
       `,
       false
     )
+    this.ensureColumn('users', 'username', 'TEXT')
+    this.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)', false)
+    this.ensureColumn('sessions', 'ip', 'TEXT')
+    this.ensureColumn('sessions', 'user_agent', 'TEXT')
     this.ensureColumn('subscription_sources', 'original_url', 'TEXT')
     this.ensureColumn('subscription_sources', 'last_success_at', 'TEXT')
     this.ensureColumn('subscription_sources', 'failed_fetch_count', 'INTEGER NOT NULL DEFAULT 0')

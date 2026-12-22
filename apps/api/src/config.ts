@@ -52,7 +52,9 @@ export type AppConfig = {
   mihomoDir: string
   webDistDir: string
   publicBaseUrl: string
+  adminUsername: string
   adminPassword: string
+  corsAllowedOrigins: string[]
   cookieSecret: string
   sessionTtlDays: number
   mihomoBin: string
@@ -89,7 +91,12 @@ export const loadConfig = (): AppConfig => {
     mihomoDir: path.join(dataDir, 'mihomo'),
     webDistDir: resolveAppPath(process.env.WEB_DIST_DIR, './apps/web/dist'),
     publicBaseUrl: process.env.PUBLIC_BASE_URL || '',
+    adminUsername: (process.env.ADMIN_USERNAME || 'admin').trim() || 'admin',
     adminPassword: process.env.ADMIN_PASSWORD || 'change-me-before-start',
+    corsAllowedOrigins: (process.env.CORS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
     cookieSecret: process.env.COOKIE_SECRET || 'change-me-to-a-long-random-string',
     sessionTtlDays: int(process.env.SESSION_TTL_DAYS, 30),
     mihomoBin: resolveMihomoBin(process.env.MIHOMO_BIN),

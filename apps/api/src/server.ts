@@ -17,8 +17,25 @@ import { TelegramService } from './telegram'
 import { GeoIpService } from './geoip'
 import { createProbeEngine } from './tester'
 import { TaskQueue } from './tasks'
+import {
+  LoginRateLimiter,
+  PublicTokenRateLimiter,
+  isOriginAllowed,
+  isSecureRequest
+} from './security'
 import { HttpError, sendOk } from './utils'
-import type { ArtifactEntity, DedupeMode, FullRunParams, ScheduledRunType, UnlockPlatform } from './types'
+import type {
+  ArtifactEntity,
+  AuthUser,
+  BackupImportSection,
+  BackupPayload,
+  DedupeMode,
+  FullRunParams,
+  ScheduledRunType,
+  ShareTargetType,
+  SubscriptionShareEntity,
+  UnlockPlatform
+} from './types'
 
 const cookieName = 'proxynest_session'
 const appRoot = path.resolve(__dirname, '../../..')
@@ -67,14 +84,79 @@ const withRequestArtifactUrls = (
   }))
 }
 
-const getToken = (request: FastifyRequest): string | null => {
+const withRequestShareUrls = <T extends SubscriptionShareEntity>(
+  items: T[],
+  request: FastifyRequest,
+  publicBaseUrl: string
+): T[] => {
+  if (!shouldUseRequestOrigin(publicBaseUrl)) return items
+  const origin = requestOrigin(request)
+  if (!origin) return items
+  return items.map((share) => ({
+    ...share,
+    clashUrl: `${origin}${share.clashPath}`,
+    v2rayUrl: `${origin}${share.v2rayPath}`
+  }))
+}
+
+const getCookieToken = (request: FastifyRequest): string | null => {
   const cookies = request.cookies as Record<string, string | undefined>
-  const cookieToken = cookies[cookieName]
-  if (cookieToken) return cookieToken
+  return cookies[cookieName] || null
+}
+
+const getBearerToken = (request: FastifyRequest): string | null => {
   const auth = request.headers.authorization
-  if (auth?.startsWith('Bearer ')) return auth.slice('Bearer '.length)
+  if (auth?.startsWith('Bearer ')) return auth.slice('Bearer '.length).trim() || null
   return null
 }
+
+const getToken = (request: FastifyRequest): string | null => {
+  return getCookieToken(request) || getBearerToken(request)
+}
+
+const pathnameOf = (rawUrl: string): string => {
+  const raw = (rawUrl || '/').split('?')[0] || '/'
+  return raw.startsWith('/') ? raw : `/${raw}`
+}
+
+const originFromReferer = (referer: string | undefined): string | undefined => {
+  if (!referer) return undefined
+  try {
+    return new URL(referer).origin
+  } catch {
+    return undefined
+  }
+}
+
+const formatTimestampForFilename = (date = new Date()): string => {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+const detectShareFormat = (fileParam: string | undefined, queryFormat: string | undefined, userAgent: string | undefined): 'clash' | 'v2ray' => {
+  const q = (queryFormat || '').trim().toLowerCase()
+  if (q === 'clash' || q === 'yaml' || q === 'yml') return 'clash'
+  if (q === 'v2ray' || q === 'txt' || q === 'base64') return 'v2ray'
+  const f = (fileParam || '').trim().toLowerCase()
+  if (f.endsWith('.yaml') || f.endsWith('.yml') || f === 'clash') return 'clash'
+  if (f.endsWith('.txt') || f === 'v2ray' || f === 'sub') return 'v2ray'
+  const ua = (userAgent || '').toLowerCase()
+  if (/(clash|mihomo|stash|flclash|verge|surfboard)/.test(ua)) return 'clash'
+  return 'v2ray'
+}
+
+const shareTargetSchema = z.enum([
+  'reusable',
+  'alive',
+  'speed',
+  'country_backup',
+  'platform_openai',
+  'platform_youtube',
+  'platform_netflix',
+  'platform_disney'
+])
+
+const authUsers = new WeakMap<FastifyRequest, AuthUser>()
 
 const buildDefaultFullParams = (store: Store, body: Record<string, unknown>): FullRunParams => {
   const settings = store.getSettings()
@@ -248,9 +330,23 @@ const main = async (): Promise<void> => {
     }
   }
 
+  const loginLimiter = new LoginRateLimiter()
+  const publicTokenLimiter = new PublicTokenRateLimiter()
+
   await app.register(cors, {
-    origin: true,
-    credentials: true
+    delegator: (req, cb) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined
+      const allowed = isOriginAllowed(
+        origin,
+        req.headers.host,
+        store.getSettings().publicBaseUrl,
+        config.corsAllowedOrigins
+      )
+      cb(null, {
+        origin: allowed ? (origin || false) : false,
+        credentials: allowed
+      })
+    }
   })
   await app.register(cookie, {
     secret: config.cookieSecret
@@ -270,43 +366,107 @@ const main = async (): Promise<void> => {
     )
   }
 
+  app.addHook('onSend', async (request, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff')
+    reply.header('X-Frame-Options', 'DENY')
+    reply.header('Referrer-Policy', 'no-referrer')
+    const pathname = pathnameOf(request.url)
+    if (pathname.startsWith('/api/')) {
+      reply.header('Cache-Control', 'no-store')
+    }
+    return payload
+  })
+
   app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof z.ZodError) {
+      return reply.status(400).send({
+        ok: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: error.issues[0]?.message || '请求参数校验失败'
+        }
+      })
+    }
     const http = error instanceof HttpError ? error : null
-    const statusCode = http?.statusCode ?? 500
+    const statusCode = http?.statusCode ?? (error.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500)
     reply.status(statusCode).send({
       ok: false,
       error: {
-        code: http?.code ?? 'INTERNAL_ERROR',
+        code: http?.code ?? (statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INTERNAL_ERROR'),
         message: http?.message ?? error.message ?? 'Internal error'
       }
     })
   })
 
   app.addHook('preHandler', async (request, _reply) => {
-    const url = request.url
-    if (url.startsWith('/sub/')) return
-    if (url === '/api/auth/login') return
-    if (!url.startsWith('/api/')) return
-    const token = getToken(request)
-    if (!token || !store.getSessionUser(token)) {
+    const pathname = pathnameOf(request.url)
+    if (pathname.startsWith('/sub/') || pathname.startsWith('/share/')) return
+    if (!pathname.startsWith('/api/')) return
+
+    const isStateChanging = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method.toUpperCase())
+    const originHeader = typeof request.headers.origin === 'string' ? request.headers.origin : undefined
+    const refererOrigin = originFromReferer(typeof request.headers.referer === 'string' ? request.headers.referer : undefined)
+    const originToCheck = originHeader || refererOrigin
+    const settings = store.getSettings()
+
+    if (pathname === '/api/auth/login' || pathname === '/api/auth/logout') {
+      if (isStateChanging && originToCheck && !isOriginAllowed(originToCheck, request.headers.host, settings.publicBaseUrl, config.corsAllowedOrigins)) {
+        throw new HttpError(403, 'CSRF_BLOCKED', '跨站请求已被拦截')
+      }
+      return
+    }
+
+    const cookieToken = getCookieToken(request)
+    const bearerToken = getBearerToken(request)
+    const token = cookieToken || bearerToken
+    const user = token ? store.getSessionUser(token) : null
+    if (!user) {
       throw new HttpError(401, 'UNAUTHORIZED', '请先登录')
     }
+    if (isStateChanging && !bearerToken && cookieToken && originToCheck) {
+      if (!isOriginAllowed(originToCheck, request.headers.host, settings.publicBaseUrl, config.corsAllowedOrigins)) {
+        throw new HttpError(403, 'CSRF_BLOCKED', '跨站请求已被拦截')
+      }
+    }
+    authUsers.set(request, user)
   })
 
   app.post('/api/auth/login', async (request, reply) => {
-    const schema = z.object({ password: z.string().min(1) })
+    const schema = z.object({
+      username: z.string().trim().min(1, '请输入用户名').max(64),
+      password: z.string().min(1, '请输入密码').max(256)
+    })
     const body = schema.parse(request.body)
-    const userId = await store.verifyPassword(body.password)
-    if (!userId) throw new HttpError(401, 'BAD_PASSWORD', '密码错误')
-    const token = store.createSession(userId)
+    const clientIp = request.ip || 'unknown'
+    const check = loginLimiter.check(clientIp, body.username)
+    if (!check.allowed) {
+      reply.header('Retry-After', String(check.retryAfterSec))
+      throw new HttpError(429, 'TOO_MANY_ATTEMPTS', `登录失败次数过多，请在 ${check.retryAfterSec} 秒后重试`)
+    }
+    const user = await store.verifyCredentials(body.username, body.password)
+    if (!user) {
+      const nextState = loginLimiter.recordFailure(clientIp, body.username)
+      if (!nextState.allowed) {
+        reply.header('Retry-After', String(nextState.retryAfterSec))
+        throw new HttpError(429, 'TOO_MANY_ATTEMPTS', `登录失败次数过多，账号已临时锁定 ${nextState.retryAfterSec} 秒`)
+      }
+      throw new HttpError(401, 'BAD_CREDENTIALS', '用户名或密码错误')
+    }
+    loginLimiter.recordSuccess(clientIp, body.username)
+    const token = store.createSession(user.id, {
+      ip: clientIp,
+      userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : undefined
+    })
     const settings = store.getSettings()
     reply.setCookie(cookieName, token, {
       path: '/',
       httpOnly: true,
       sameSite: 'lax',
+      secure: isSecureRequest(request),
       maxAge: settings.auth.sessionTtlDays * 24 * 60 * 60
     })
-    return sendOk(reply, { user: { id: userId } })
+    const defaultPasswordWarning = await store.isUsingDefaultPassword(user.id)
+    return sendOk(reply, { user: { ...user, defaultPasswordWarning } })
   })
 
   app.post('/api/auth/logout', async (request, reply) => {
@@ -316,21 +476,51 @@ const main = async (): Promise<void> => {
     return sendOk(reply, true)
   })
 
-  app.get('/api/auth/me', async (request, reply) => {
-    const token = getToken(request)
-    const user = token ? store.getSessionUser(token) : null
+  app.post('/api/auth/logout-all', async (request, reply) => {
+    const user = authUsers.get(request)
     if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录')
-    return sendOk(reply, { user })
+    store.deleteAllSessionsForUser(user.id)
+    reply.clearCookie(cookieName, { path: '/' })
+    return sendOk(reply, true)
+  })
+
+  app.get('/api/auth/me', async (request, reply) => {
+    const user = authUsers.get(request)
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录')
+    const defaultPasswordWarning = await store.isUsingDefaultPassword(user.id)
+    return sendOk(reply, { user: { ...user, defaultPasswordWarning } })
+  })
+
+  app.post('/api/auth/account', async (request, reply) => {
+    const user = authUsers.get(request)
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录')
+    const schema = z.object({
+      oldPassword: z.string().min(1, '请输入当前密码').max(256),
+      newUsername: z.string().trim().max(64).optional(),
+      newPassword: z.string().max(256).optional()
+    })
+    const body = schema.parse(request.body)
+    const updated = await store.updateAccount(user.id, {
+      oldPassword: body.oldPassword,
+      newUsername: body.newUsername === '' ? undefined : body.newUsername,
+      newPassword: body.newPassword === '' ? undefined : body.newPassword
+    })
+    reply.clearCookie(cookieName, { path: '/' })
+    return sendOk(reply, { user: updated })
   })
 
   app.post('/api/auth/change-password', async (request, reply) => {
+    const user = authUsers.get(request)
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录')
     const schema = z.object({
-      oldPassword: z.string().min(1),
-      newPassword: z.string().min(6)
+      oldPassword: z.string().min(1, '请输入当前密码').max(256),
+      newPassword: z.string().min(8, '新密码长度至少为 8 位').max(256)
     })
     const body = schema.parse(request.body)
-    const ok = await store.changePassword(body.oldPassword, body.newPassword)
-    if (!ok) throw new HttpError(400, 'BAD_PASSWORD', '旧密码错误')
+    await store.updateAccount(user.id, {
+      oldPassword: body.oldPassword,
+      newPassword: body.newPassword
+    })
     reply.clearCookie(cookieName, { path: '/' })
     return sendOk(reply, true)
   })
@@ -797,14 +987,191 @@ const main = async (): Promise<void> => {
         // Non-fatal if artifacts cannot be regenerated immediately.
       }
     }
-    return sendOk(reply, {
-      ...store.getPublicSettings(),
-      telegram: {
-        ...next.telegram,
-        botToken: undefined,
-        botTokenSet: Boolean(next.telegram.botToken)
-      }
+    return sendOk(reply, store.getPublicSettings())
+  })
+
+  // ==================== 订阅分发管理与公开访问 ====================
+
+  app.get('/api/shares', async (request, reply) => {
+    const publicBaseUrl = store.getSettings().publicBaseUrl
+    const items = withRequestShareUrls(store.listShares(), request, publicBaseUrl).map((share) => ({
+      ...share,
+      nodeCount: artifacts.getNodesForTarget(share.targetType, share.maxNodes).length
+    }))
+    return sendOk(reply, { items })
+  })
+
+  app.post('/api/shares', async (request, reply) => {
+    const schema = z.object({
+      name: z.string().trim().min(1, '请填写分发名称').max(100),
+      targetType: shareTargetSchema,
+      smartTemplate: z.boolean().optional(),
+      maxNodes: z.number().int().min(1).max(10000).nullable().optional(),
+      enabled: z.boolean().optional(),
+      expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
+      maxAccessCount: z.number().int().min(1).max(1000000).nullable().optional(),
+      note: z.string().max(500).nullable().optional()
     })
+    const body = schema.parse(request.body)
+    const created = store.createShare(body)
+    const [decorated] = withRequestShareUrls([created], request, store.getSettings().publicBaseUrl)
+    return sendOk(reply, {
+      ...decorated,
+      nodeCount: artifacts.getNodesForTarget(created.targetType, created.maxNodes).length
+    })
+  })
+
+  app.patch('/api/shares/:id', async (request, reply) => {
+    const params = z.object({ id: z.string().min(1) }).parse(request.params)
+    const schema = z.object({
+      name: z.string().trim().min(1).max(100).optional(),
+      targetType: shareTargetSchema.optional(),
+      smartTemplate: z.boolean().optional(),
+      maxNodes: z.number().int().min(1).max(10000).nullable().optional(),
+      enabled: z.boolean().optional(),
+      expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
+      maxAccessCount: z.number().int().min(1).max(1000000).nullable().optional(),
+      note: z.string().max(500).nullable().optional()
+    })
+    const body = schema.parse(request.body)
+    const updated = store.updateShare(params.id, body)
+    if (!updated) throw new HttpError(404, 'NOT_FOUND', '分发链接不存在')
+    const [decorated] = withRequestShareUrls([updated], request, store.getSettings().publicBaseUrl)
+    return sendOk(reply, {
+      ...decorated,
+      nodeCount: artifacts.getNodesForTarget(updated.targetType, updated.maxNodes).length
+    })
+  })
+
+  app.delete('/api/shares/:id', async (request, reply) => {
+    const params = z.object({ id: z.string().min(1) }).parse(request.params)
+    const ok = store.deleteShare(params.id)
+    if (!ok) throw new HttpError(404, 'NOT_FOUND', '分发链接不存在')
+    return sendOk(reply, true)
+  })
+
+  app.post('/api/shares/:id/rotate', async (request, reply) => {
+    const params = z.object({ id: z.string().min(1) }).parse(request.params)
+    const updated = store.rotateShareToken(params.id)
+    if (!updated) throw new HttpError(404, 'NOT_FOUND', '分发链接不存在')
+    const [decorated] = withRequestShareUrls([updated], request, store.getSettings().publicBaseUrl)
+    return sendOk(reply, {
+      ...decorated,
+      nodeCount: artifacts.getNodesForTarget(updated.targetType, updated.maxNodes).length
+    })
+  })
+
+  const serveShare = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    token: string,
+    fileParam?: string
+  ) => {
+    const clientIp = request.ip || 'unknown'
+    const limit = publicTokenLimiter.check(clientIp)
+    if (!limit.allowed) {
+      reply.header('Retry-After', String(limit.retryAfterSec))
+      throw new HttpError(429, 'TOO_MANY_REQUESTS', `请求过于频繁，请在 ${limit.retryAfterSec} 秒后重试`)
+    }
+    const share = store.getShareByToken(token)
+    if (!share) {
+      publicTokenLimiter.recordInvalid(clientIp)
+      throw new HttpError(404, 'NOT_FOUND', '订阅链接不存在')
+    }
+    if (!share.enabled) {
+      throw new HttpError(403, 'SHARE_DISABLED', '该分发链接已被禁用')
+    }
+    if (share.expiresAt && new Date(share.expiresAt).getTime() <= Date.now()) {
+      throw new HttpError(410, 'SHARE_EXPIRED', '该分发链接已过期')
+    }
+    if (share.maxAccessCount != null && share.maxAccessCount > 0 && share.accessCount >= share.maxAccessCount) {
+      throw new HttpError(403, 'SHARE_EXHAUSTED', '该分发链接已达最大访问次数')
+    }
+
+    const query = z.object({ format: z.string().optional() }).parse(request.query)
+    const format = detectShareFormat(
+      fileParam,
+      query.format,
+      typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : undefined
+    )
+    const nodes = artifacts.getNodesForTarget(share.targetType, share.maxNodes)
+    const content = format === 'clash'
+      ? exportClashSubscription(nodes, { smartTemplate: share.smartTemplate })
+      : exportV2raySubscription(nodes)
+    store.recordShareAccess(share.id)
+
+    const expireSec = share.expiresAt ? Math.floor(new Date(share.expiresAt).getTime() / 1000) : null
+    const userInfo = expireSec != null
+      ? `upload=0; download=0; total=0; expire=${expireSec}`
+      : 'upload=0; download=0; total=0'
+    reply.header('Cache-Control', 'no-store')
+    reply.header('Profile-Title', `base64:${Buffer.from(share.name, 'utf8').toString('base64')}`)
+    reply.header('Subscription-Userinfo', userInfo)
+    reply.header('Content-Type', format === 'clash' ? 'application/yaml; charset=utf-8' : 'text/plain; charset=utf-8')
+    return reply.send(content)
+  }
+
+  app.get('/share/:token', async (request, reply) => {
+    const params = z.object({ token: z.string().min(1) }).parse(request.params)
+    return serveShare(request, reply, params.token)
+  })
+
+  app.get('/share/:token/:file', async (request, reply) => {
+    const params = z.object({ token: z.string().min(1), file: z.string().min(1) }).parse(request.params)
+    return serveShare(request, reply, params.token, params.file)
+  })
+
+  // ==================== 一键备份与导入 ====================
+
+  app.get('/api/backup/export', async (request, reply) => {
+    const query = z.object({
+      includeSecrets: z.enum(['true', 'false']).optional(),
+      includeAliveNodes: z.enum(['true', 'false']).optional()
+    }).parse(request.query)
+    const payload = store.exportBackup({
+      includeSecrets: query.includeSecrets === 'true',
+      includeAliveNodes: query.includeAliveNodes === 'true'
+    })
+    const filename = `proxynest-backup-${formatTimestampForFilename()}.json`
+    reply.header('Cache-Control', 'no-store')
+    reply.header('Content-Type', 'application/json; charset=utf-8')
+    reply.header('Content-Disposition', `attachment; filename="${filename}"`)
+    return reply.send(JSON.stringify(payload, null, 2))
+  })
+
+  app.post('/api/backup/import', { bodyLimit: 25 * 1024 * 1024 }, async (request, reply) => {
+    const sectionSchema = z.enum(['settings', 'sources', 'shares', 'reusablePool', 'aliveNodes'])
+    const schema = z.object({
+      mode: z.enum(['merge', 'replace']).default('merge'),
+      sections: z.array(sectionSchema).min(1, '请至少选择一个导入模块'),
+      payload: z.object({
+        schemaVersion: z.literal(1),
+        exportedAt: z.string(),
+        app: z.literal('proxynest'),
+        includesSecrets: z.boolean().default(false),
+        includesAliveNodes: z.boolean().default(false),
+        settings: z.record(z.unknown()).optional(),
+        sources: z.array(z.record(z.unknown())).optional(),
+        shares: z.array(z.record(z.unknown())).optional(),
+        reusablePool: z.array(z.record(z.unknown())).optional(),
+        aliveNodes: z.array(z.record(z.unknown())).optional()
+      })
+    })
+    const body = schema.parse(request.body)
+    const result = store.importBackup(
+      body.payload as unknown as BackupPayload,
+      {
+        mode: body.mode,
+        sections: body.sections as BackupImportSection[]
+      }
+    )
+    applySchedule()
+    try {
+      artifacts.generateStandardArtifacts()
+    } catch {
+      // 导入后产物重建失败不阻断返回
+    }
+    return sendOk(reply, result)
   })
 
   app.post('/api/settings/sub-token/regenerate', async (request, reply) => {
@@ -830,21 +1197,33 @@ const main = async (): Promise<void> => {
   })
 
   app.get('/sub/:token/*', async (request, reply) => {
+    const clientIp = request.ip || 'unknown'
+    const limit = publicTokenLimiter.check(clientIp)
+    if (!limit.allowed) {
+      reply.header('Retry-After', String(limit.retryAfterSec))
+      throw new HttpError(429, 'TOO_MANY_REQUESTS', `请求过于频繁，请在 ${limit.retryAfterSec} 秒后重试`)
+    }
     const params = z.object({
       token: z.string(),
       '*': z.string()
     }).parse(request.params)
     const artifact = artifacts.readPublicArtifact(params.token, params['*'])
-    if (!artifact) throw new HttpError(404, 'NOT_FOUND', 'Not found')
+    if (!artifact) {
+      publicTokenLimiter.recordInvalid(clientIp)
+      throw new HttpError(404, 'NOT_FOUND', 'Not found')
+    }
+    reply.header('Cache-Control', 'no-store')
     reply.header('Content-Type', artifact.contentType)
     return reply.send(fs.createReadStream(artifact.filePath))
   })
 
   app.setNotFoundHandler((request, reply) => {
+    const pathname = pathnameOf(request.url)
     if (
       request.method === 'GET' &&
-      !request.url.startsWith('/api/') &&
-      !request.url.startsWith('/sub/') &&
+      !pathname.startsWith('/api/') &&
+      !pathname.startsWith('/sub/') &&
+      !pathname.startsWith('/share/') &&
       fs.existsSync(webIndexPath)
     ) {
       return reply.type('text/html; charset=utf-8').send(fs.createReadStream(webIndexPath))

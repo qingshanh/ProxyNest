@@ -4,6 +4,7 @@ import {
   Activity,
   Layers,
   LayoutDashboard,
+  Link2,
   LogOut,
   Menu,
   Moon,
@@ -11,8 +12,10 @@ import {
   Server,
   Settings,
   Share2,
+  ShieldAlert,
   Star,
   Sun,
+  User,
   X
 } from 'lucide-react'
 import { useAuth } from './auth'
@@ -24,11 +27,12 @@ const navItems = [
   { to: '/reusable-nodes', label: '优质节点池', icon: Star },
   { to: '/tasks', label: '任务中心', icon: Activity },
   { to: '/artifacts', label: '订阅输出', icon: Share2 },
+  { to: '/shares', label: '订阅分发', icon: Link2 },
   { to: '/settings', label: '设置', icon: Settings }
 ]
 
 export function Layout() {
-  const { logout } = useAuth()
+  const { user, logout } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const [theme, setTheme] = useState(
@@ -167,7 +171,34 @@ export function Layout() {
           })}
         </nav>
 
-        <div style={{ padding: '12px', borderTop: '1px solid var(--c-border)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <div style={{ padding: '12px', borderTop: '1px solid var(--c-border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {user && (
+            <button
+              type="button"
+              className="sidebar-btn"
+              onClick={() => navigate('/settings')}
+              title="查看账号与安全设置"
+              style={{
+                justifyContent: 'space-between',
+                background: user.defaultPasswordWarning ? 'rgba(245,158,11,.12)' : 'var(--c-surface-muted)',
+                border: user.defaultPasswordWarning ? '1px solid rgba(245,158,11,.4)' : '1px solid var(--c-border)',
+                color: 'var(--c-text)'
+              }}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                <User size={14} style={{ flexShrink: 0, color: user.defaultPasswordWarning ? 'var(--c-warning)' : 'var(--c-primary)' }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
+                  {user.username}
+                </span>
+              </span>
+              {user.defaultPasswordWarning && (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: '.72em', color: 'var(--c-warning)', fontWeight: 600, flexShrink: 0 }}>
+                  <ShieldAlert size={13} />
+                  弱密码
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             className="sidebar-btn"

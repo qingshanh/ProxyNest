@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   Check,
   Copy,
@@ -7,6 +8,7 @@ import {
   Film,
   Globe,
   KeyRound,
+  Link2,
   QrCode,
   RefreshCw,
   Share2,
@@ -90,6 +92,7 @@ function clientImportLinks(artifact: ArtifactEntity): QrClientLink[] {
 }
 
 export function ArtifactsPage() {
+  const navigate = useNavigate()
   const [artifacts, setArtifacts] = useState<ArtifactEntity[]>([])
   const [loading, setLoading] = useState(true)
   const [toast, setToast] = useState<string | null>(null)
@@ -203,6 +206,10 @@ export function ArtifactsPage() {
           <button type="button" className="btn btn-ghost btn-sm" onClick={fetchArtifacts}>
             <RefreshCw size={14} />
             刷新
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => navigate('/shares')}>
+            <Link2 size={14} />
+            创建分发链接
           </button>
           <button type="button" className="btn btn-danger btn-sm" onClick={handleRegenerateToken}>
             <KeyRound size={14} />

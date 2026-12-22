@@ -1,11 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
 import { api } from './api'
+import type { AuthUser } from './types'
 
 type AuthState = {
-  user: { id: string } | null
+  user: AuthUser | null
   loading: boolean
-  login: (password: string) => Promise<void>
+  login: (username: string, password: string) => Promise<void>
   logout: () => Promise<void>
+  refresh: () => Promise<void>
   error: string | null
 }
 
@@ -14,13 +16,14 @@ const AuthContext = createContext<AuthState>({
   loading: true,
   login: async () => {},
   logout: async () => {},
+  refresh: async () => {},
   error: null
 })
 
 export const useAuth = () => useContext(AuthContext)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<{ id: string } | null>(null)
+  const [user, setUser] = useState<AuthUser | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -39,10 +42,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     check()
   }, [check])
 
-  const login = useCallback(async (password: string) => {
+  const login = useCallback(async (username: string, password: string) => {
     setError(null)
     try {
-      const data = await api.auth.login(password)
+      const data = await api.auth.login(username, password)
       setUser(data.user)
     } catch (e) {
       setError(e instanceof Error ? e.message : '登录失败')
@@ -58,7 +61,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, error }}>
+    <AuthContext.Provider value={{ user, loading, login, logout, refresh: check, error }}>
       {children}
     </AuthContext.Provider>
   )

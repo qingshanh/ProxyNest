@@ -1,3 +1,100 @@
+export type AuthUser = {
+  id: string
+  username: string
+  defaultPasswordWarning?: boolean
+}
+
+export type ShareTargetType =
+  | 'reusable'
+  | 'alive'
+  | 'speed'
+  | 'country_backup'
+  | 'platform_openai'
+  | 'platform_youtube'
+  | 'platform_netflix'
+  | 'platform_disney'
+
+export type ShareStatus = 'active' | 'expired' | 'disabled' | 'exhausted'
+
+export type SubscriptionShareEntity = {
+  id: string
+  name: string
+  token: string
+  targetType: ShareTargetType
+  smartTemplate: boolean
+  maxNodes: number | null
+  enabled: boolean
+  expiresAt: string | null
+  maxAccessCount: number | null
+  accessCount: number
+  lastAccessAt: string | null
+  note: string | null
+  status: ShareStatus
+  clashPath: string
+  v2rayPath: string
+  clashUrl: string
+  v2rayUrl: string
+  createdAt: string
+  updatedAt: string
+}
+
+export type BackupPayload = {
+  schemaVersion: 1
+  exportedAt: string
+  app: 'proxynest'
+  includesSecrets: boolean
+  includesAliveNodes: boolean
+  settings?: Partial<AppSettings>
+  sources?: SourceEntity[]
+  shares?: Array<{
+    id: string
+    name: string
+    token: string
+    targetType: ShareTargetType
+    smartTemplate: boolean
+    maxNodes: number | null
+    enabled: boolean
+    expiresAt: string | null
+    maxAccessCount: number | null
+    accessCount: number
+    lastAccessAt: string | null
+    note: string | null
+    createdAt: string
+    updatedAt: string
+  }>
+  reusablePool?: Array<{
+    id: string
+    fingerprint: string
+    node: NodeEntity
+    qualityScore: number
+    successStreak: number
+    failStreak: number
+    aliveFailStreak: number
+    speedFailStreak: number
+    latencyFailStreak: number
+    keepForReprobe: boolean
+    poolReason: string | null
+    nextRecheckAt: string | null
+    lastPoolAt: string | null
+    createdAt: string
+    updatedAt: string
+  }>
+  aliveNodes?: NodeEntity[]
+}
+
+export type BackupImportSection = 'settings' | 'sources' | 'shares' | 'reusablePool' | 'aliveNodes'
+
+export type BackupImportResult = {
+  mode: 'merge' | 'replace'
+  applied: {
+    settings: boolean
+    sources: number
+    shares: number
+    reusablePool: number
+    aliveNodes: number
+  }
+}
+
 export type ApiResponse<T> = {
   ok: boolean
   data?: T
