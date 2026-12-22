@@ -31,7 +31,7 @@ export class ArtifactService {
       .sort((a, b) => (b.speedBps ?? 0) - (a.speedBps ?? 0))
     this.generatePair('alive', '活跃节点', alive)
     this.generatePair('speed', '测速合格节点', speed)
-    this.generatePair('suspicious', 'HTTPS 瀹夊叏鍙枒鑺傜偣', suspicious)
+    this.generatePair('suspicious', 'HTTPS 安全可疑节点', suspicious)
     for (const platform of ['openai', 'youtube', 'netflix', 'disney'] as UnlockPlatform[]) {
       const nodes = alive.filter((node) => node.unlock[platform]?.available)
       this.generatePair(`platform/${platform}`, platformTitles[platform], nodes)
@@ -68,7 +68,9 @@ export class ArtifactService {
     const relative = `${slug}.${extension}`
     const filePath = path.join(this.config.artifactsDir, relative)
     fs.mkdirSync(path.dirname(filePath), { recursive: true })
-    const content = extension === 'yaml' ? exportClashSubscription(nodes) : exportV2raySubscription(nodes)
+    const content = extension === 'yaml'
+      ? exportClashSubscription(nodes, { smartTemplate: Boolean(settings.export?.smartClashTemplate) })
+      : exportV2raySubscription(nodes)
     fs.writeFileSync(filePath, content, 'utf8')
     this.store.upsertArtifact({
       key,

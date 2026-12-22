@@ -27,6 +27,7 @@ export type ProxyProtocol =
   | 'http'
   | 'socks5'
   | 'anytls'
+  | 'wireguard'
   | 'unknown'
 
 export type DedupeMode =
@@ -101,6 +102,9 @@ export type SourceEntity = {
   discoveredBy: string | null
   contentSignature: string | null
   nodeCount: number
+  aliveCount?: number
+  speedCount?: number
+  reusableCount?: number
   typeSummary: Record<string, number>
   createdAt: string
   updatedAt: string
@@ -128,6 +132,7 @@ export type NodeEntity = {
   security: SecurityCheck
   unlock: UnlockMap
   duplicateGroup: string | null
+  shareUri?: string | null
   lastTestedAt: string | null
   createdAt: string
   updatedAt: string
@@ -266,6 +271,10 @@ export type AppSettings = {
     removeAfterAliveFailures: number
     removeAfterSpeedFailures: number
     removeAfterLatencyFailures: number
+    maxPoolSize: number
+  }
+  export: {
+    smartClashTemplate: boolean
   }
   telegram: {
     enabled: boolean

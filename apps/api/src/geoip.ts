@@ -247,20 +247,52 @@ export const inferCountryFromText = (text: string): GeoResult => {
 export class GeoIpService {
   private reader: { get(ip: string): unknown } | null = null
   private triedLocal = false
+  private readonly cache = new Map<string, { value: GeoResult; expiresAt: number }>()
+  private readonly inflight = new Map<string, Promise<GeoResult>>()
+  private readonly cacheTtlMs = 7 * 24 * 60 * 60 * 1000
 
   constructor(private readonly config: AppConfig) {}
 
   async lookup(ip: string | null | undefined, options: GeoLookupOptions = {}, signal?: AbortSignal): Promise<GeoResult> {
     throwIfAborted(signal)
-    if (!ip) return { countryCode: null, countryName: null }
+    const normalizedIp = ip?.trim()
+    if (!normalizedIp) return { countryCode: null, countryName: null }
+
+    const cached = this.cache.get(normalizedIp)
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value
+    }
+
     const mode = options.mode ?? 'local_with_api_fallback'
+    if (mode !== 'api_only') {
+      const local = await this.lookupLocal(normalizedIp)
+      if (local.countryCode || mode === 'local_only') {
+        if (local.countryCode) this.setCache(normalizedIp, local)
+        return local
+      }
+    }
 
-    if (mode === 'api_only') return this.lookupApi(ip, options.apiUrl, signal)
+    const existingPromise = this.inflight.get(normalizedIp)
+    if (existingPromise) return existingPromise
 
-    const local = await this.lookupLocal(ip)
-    if (local.countryCode || mode === 'local_only') return local
+    const promise = this.lookupApi(normalizedIp, options.apiUrl, signal)
+      .then((res) => {
+        if (res.countryCode) this.setCache(normalizedIp, res)
+        return res
+      })
+      .finally(() => {
+        this.inflight.delete(normalizedIp)
+      })
+    this.inflight.set(normalizedIp, promise)
+    return promise
+  }
 
-    return this.lookupApi(ip, options.apiUrl, signal)
+  private setCache(ip: string, value: GeoResult): void {
+    if (this.cache.size >= 5000) {
+      const firstKey = this.cache.keys().next().value
+      if (firstKey) this.cache.delete(firstKey)
+    }
+    this.cache.set(ip, { value, expiresAt: Date.now() + this.cacheTtlMs })
   }
 
   async updateDatabase(databaseUrl: string, signal?: AbortSignal): Promise<GeoIpUpdateResult> {
@@ -325,36 +357,45 @@ export class GeoIpService {
   }
 
   private async lookupApi(ip: string, apiUrl?: string, signal?: AbortSignal): Promise<GeoResult> {
-    try {
-      throwIfAborted(signal)
-      const url = this.buildApiUrl(ip, apiUrl)
-      const res = await fetch(url, {
-        signal: withTimeoutSignal(5000, signal)
-      })
-      if (!res.ok) return { countryCode: null, countryName: null }
-      const json = (await res.json()) as {
-        status?: string
-        country?: string
-        countryName?: string
-        country_name?: string
-        countryCode?: string
-        country_code?: string
-        code?: string
+    const urls = apiUrl?.trim()
+      ? [this.buildApiUrl(ip, apiUrl)]
+      : [
+          `https://api.country.is/${encodeURIComponent(ip)}`,
+          `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,countryCode`
+        ]
+    for (const url of urls) {
+      try {
+        throwIfAborted(signal)
+        const res = await fetch(url, {
+          signal: withTimeoutSignal(4000, signal)
+        })
+        if (!res.ok) continue
+        const json = (await res.json()) as {
+          status?: string
+          country?: string
+          countryName?: string
+          country_name?: string
+          countryCode?: string
+          country_code?: string
+          code?: string
+        }
+        if (json.status && json.status !== 'success') continue
+        const countryCode =
+          json.countryCode ||
+          json.country_code ||
+          json.code ||
+          (json.country && /^[A-Za-z]{2}$/.test(json.country) ? json.country : undefined)
+        if (!countryCode) continue
+        const normalizedCode = countryCode.toUpperCase()
+        return {
+          countryCode: normalizedCode,
+          countryName: countryNameFromCode(normalizedCode) || json.country || json.countryName || json.country_name || normalizedCode
+        }
+      } catch {
+        // Try next GeoIP API endpoint
       }
-      if (json.status && json.status !== 'success') return { countryCode: null, countryName: null }
-      const countryCode =
-        json.countryCode ||
-        json.country_code ||
-        json.code ||
-        (json.country && /^[A-Za-z]{2}$/.test(json.country) ? json.country : undefined)
-      if (!countryCode) return { countryCode: null, countryName: null }
-      return {
-        countryCode,
-        countryName: countryNameFromCode(countryCode) || json.country || json.countryName || json.country_name || countryCode
-      }
-    } catch {
-      return { countryCode: null, countryName: null }
     }
+    return { countryCode: null, countryName: null }
   }
 
   private buildApiUrl(ip: string, apiUrl?: string): string {

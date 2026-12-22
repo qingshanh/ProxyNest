@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import net from 'node:net'
 import type { ArtifactService } from './artifacts'
 import type { GeoIpService } from './geoip'
-import { inferCountryFromText } from './geoip'
+import { countryNameFromCode, inferCountryFromText } from './geoip'
 import type { ProbeEngine } from './tester'
 import type { SubscriptionService } from './subscriptions'
 import type { TelegramService } from './telegram'
@@ -320,7 +320,7 @@ export class TaskQueue {
   }
 
   private async runAlive(runId: string, params: Record<string, unknown>): Promise<ProbeCandidate[]> {
-    const requestedConcurrency = Number(params.concurrency ?? 100)
+    const requestedConcurrency = Number(params.concurrency ?? 300)
     const timeoutMs = Number(params.timeoutMs ?? 30000)
     const nodeIds = this.stringSetParam(params.nodeIds)
     const poolIds = this.stringSetParam(params.poolIds)
@@ -346,13 +346,14 @@ export class TaskQueue {
       if (!result.alive) {
         this.removeDeadCandidate(candidate)
       } else {
-        const geo = await this.resolveNodeCountry(node, result.exitIp, this.signal(runId))
+        const geo = await this.resolveNodeCountry(node, result.exitIp, result.countryHint, this.signal(runId))
         const updated = this.updateCandidateProbe(candidate, {
           alive: true,
           latencyMs: result.latencyMs,
           exitIp: result.exitIp,
           countryCode: geo.countryCode,
           countryName: geo.countryName,
+          security: result.security ?? node.security,
           lastTestedAt: nowIso()
         })
         if (updated) aliveCandidates.push({ ...candidate, node: updated })
@@ -393,45 +394,46 @@ export class TaskQueue {
       )
     } else {
       await runLimited(candidates, concurrency, async (candidate) => {
-      this.ensureNotCancelled(runId)
-      await this.pausePoint(runId)
-      this.startProgressNode(runId, candidate, 'alive')
-      this.progress(runId, 'running', 'alive', done, candidates.length, '测活中', { alive })
-      try {
-        const node = candidate.node
-        const result = await this.services.probe.testAlive(node, timeoutMs, this.signal(runId))
-        if (result.alive) alive += 1
-        if (!result.alive) {
-          this.removeDeadCandidate(candidate)
-        } else {
-          const geo = await this.resolveNodeCountry(node, result.exitIp, this.signal(runId))
-          const updated = this.updateCandidateProbe(candidate, {
-            alive: true,
-            latencyMs: result.latencyMs,
-            exitIp: result.exitIp,
-            countryCode: geo.countryCode,
-            countryName: geo.countryName,
-            lastTestedAt: nowIso()
-          })
-          if (updated) aliveCandidates.push({ ...candidate, node: updated })
-        }
-        this.finishProgressNode(runId, candidate, 'alive', result.alive ? 'success' : 'failed', {
-          alive: result.alive,
-          latencyMs: result.latencyMs,
-          detail: result.detail
-        })
-      } catch (error) {
-        if (this.isCancelled(runId, error)) throw new TaskCancelledError()
-        this.removeDeadCandidate(candidate)
-        this.finishProgressNode(runId, candidate, 'alive', 'failed', {
-          alive: false,
-          latencyMs: null,
-          detail: error instanceof Error ? error.message : String(error)
-        })
-      } finally {
-        done += 1
+        this.ensureNotCancelled(runId)
+        await this.pausePoint(runId)
+        this.startProgressNode(runId, candidate, 'alive')
         this.progress(runId, 'running', 'alive', done, candidates.length, '测活中', { alive })
-      }
+        try {
+          const node = candidate.node
+          const result = await this.services.probe.testAlive(node, timeoutMs, this.signal(runId))
+          if (result.alive) alive += 1
+          if (!result.alive) {
+            this.removeDeadCandidate(candidate)
+          } else {
+            const geo = await this.resolveNodeCountry(node, result.exitIp, result.countryHint, this.signal(runId))
+            const updated = this.updateCandidateProbe(candidate, {
+              alive: true,
+              latencyMs: result.latencyMs,
+              exitIp: result.exitIp,
+              countryCode: geo.countryCode,
+              countryName: geo.countryName,
+              security: result.security ?? node.security,
+              lastTestedAt: nowIso()
+            })
+            if (updated) aliveCandidates.push({ ...candidate, node: updated })
+          }
+          this.finishProgressNode(runId, candidate, 'alive', result.alive ? 'success' : 'failed', {
+            alive: result.alive,
+            latencyMs: result.latencyMs,
+            detail: result.detail
+          })
+        } catch (error) {
+          if (this.isCancelled(runId, error)) throw new TaskCancelledError()
+          this.removeDeadCandidate(candidate)
+          this.finishProgressNode(runId, candidate, 'alive', 'failed', {
+            alive: false,
+            latencyMs: null,
+            detail: error instanceof Error ? error.message : String(error)
+          })
+        } finally {
+          done += 1
+          this.progress(runId, 'running', 'alive', done, candidates.length, '测活中', { alive })
+        }
       }, () => this.isCancelled(runId))
     }
     this.renumberCandidates(aliveCandidates)
@@ -444,15 +446,16 @@ export class TaskQueue {
     params: Record<string, unknown>,
     candidates?: ProbeCandidate[]
   ): Promise<ProbeCandidate[]> {
-    const concurrency = Number(params.concurrency ?? 12)
+    const concurrency = Number(params.concurrency ?? 4)
     const timeoutMs = Number(params.timeoutMs ?? 30000)
     const minMBps = Number(params.minMBps ?? 3)
     const targetCount = Number(params.targetCount ?? 30)
-    const testUrl = String(params.testUrl ?? 'https://speed.cloudflare.com/__down?bytes=1048576')
+    const testUrl = String(params.testUrl ?? 'https://speed.cloudflare.com/__down?bytes=10485760')
     const nodeIds = this.stringSetParam(params.nodeIds)
     const poolIds = this.stringSetParam(params.poolIds)
     const hasTargetFilter = nodeIds.size > 0 || poolIds.size > 0
-    const rankedNodes = (candidates ?? this.getCandidatesForParams(params, !hasTargetFilter))
+    const allAliveCandidates = candidates ?? this.getCandidatesForParams(params, !hasTargetFilter)
+    const rankedNodes = allAliveCandidates
       .filter((candidate) => {
         if (!hasTargetFilter && !candidate.node.alive) return false
         if (!hasTargetFilter) return true
@@ -460,7 +463,9 @@ export class TaskQueue {
         return Boolean(candidate.poolId && poolIds.has(candidate.poolId))
       })
       .sort((a, b) => this.speedCandidateScore(b) - this.speedCandidateScore(a))
-    const maxCandidates = hasTargetFilter ? rankedNodes.length : Math.min(rankedNodes.length, Math.max(targetCount * 4, 120))
+    const maxCandidates = hasTargetFilter || targetCount <= 0
+      ? rankedNodes.length
+      : Math.min(rankedNodes.length, Math.max(targetCount * 6, 200))
     const nodes = rankedNodes.slice(0, maxCandidates)
     if (!nodes.length) {
       throw new Error('没有可测速的存活节点，请先运行测活并确认至少一个节点存活')
@@ -471,6 +476,7 @@ export class TaskQueue {
     const minBps = minMBps * 1024 * 1024
     let done = 0
     let qualified = 0
+    const shouldStopSpeed = () => this.isCancelled(runId) || (targetCount > 0 && qualified >= targetCount)
     const handleSpeedResult = async (
       candidate: ProbeCandidate,
       result: Awaited<ReturnType<ProbeEngine['testSpeed']>>
@@ -480,6 +486,7 @@ export class TaskQueue {
       this.updateCandidateProbe(candidate, {
         speedBps: result.bps,
         speedQualified: ok,
+        security: result.security ?? candidate.node.security,
         lastTestedAt: nowIso()
       })
       this.finishProgressNode(runId, candidate, 'speed', ok ? 'success' : 'failed', {
@@ -515,39 +522,39 @@ export class TaskQueue {
             this.clearActiveProgressNode(runId, candidate.node.id)
           }
         },
-        () => this.isCancelled(runId) || qualified >= targetCount
+        shouldStopSpeed
       )
     } else {
-    await runLimited(nodes, concurrency, async (candidate) => {
-      this.ensureNotCancelled(runId)
-      await this.pausePoint(runId)
-      if (qualified >= targetCount) return
-      this.startProgressNode(runId, candidate, 'speed')
-      this.progress(runId, 'running', 'speed', done, nodes.length, '测速中', { qualified })
-      try {
-        const node = candidate.node
-        const result = await this.services.probe.testSpeed(node, testUrl, timeoutMs, this.signal(runId))
-        await handleSpeedResult(candidate, result)
-      } catch (error) {
-        if (this.isCancelled(runId, error)) throw new TaskCancelledError()
-        this.updateCandidateProbe(candidate, {
-          speedBps: 0,
-          speedQualified: false,
-          lastTestedAt: nowIso()
-        })
-        this.finishProgressNode(runId, candidate, 'speed', 'failed', {
-          speedMBps: 0,
-          detail: error instanceof Error ? error.message : String(error)
-        })
-      } finally {
-        done += 1
+      await runLimited(nodes, concurrency, async (candidate) => {
+        this.ensureNotCancelled(runId)
+        await this.pausePoint(runId)
+        if (targetCount > 0 && qualified >= targetCount) return
+        this.startProgressNode(runId, candidate, 'speed')
         this.progress(runId, 'running', 'speed', done, nodes.length, '测速中', { qualified })
-      }
-    }, () => this.isCancelled(runId) || qualified >= targetCount)
+        try {
+          const node = candidate.node
+          const result = await this.services.probe.testSpeed(node, testUrl, timeoutMs, this.signal(runId))
+          await handleSpeedResult(candidate, result)
+        } catch (error) {
+          if (this.isCancelled(runId, error)) throw new TaskCancelledError()
+          this.updateCandidateProbe(candidate, {
+            speedBps: 0,
+            speedQualified: false,
+            lastTestedAt: nowIso()
+          })
+          this.finishProgressNode(runId, candidate, 'speed', 'failed', {
+            speedMBps: 0,
+            detail: error instanceof Error ? error.message : String(error)
+          })
+        } finally {
+          done += 1
+          this.progress(runId, 'running', 'speed', done, nodes.length, '测速中', { qualified })
+        }
+      }, shouldStopSpeed)
     }
-    this.renumberCandidates(nodes)
+    this.renumberCandidates(allAliveCandidates)
     this.patchStats(runId, { speedQualified: qualified, speedTested: done })
-    return nodes
+    return allAliveCandidates
   }
 
   private async runUnlock(
@@ -571,76 +578,132 @@ export class TaskQueue {
     let done = 0
     const unlocked: Record<string, number> = Object.fromEntries(platforms.map((platform) => [platform, 0]))
     this.progress(runId, 'running', 'unlock', 0, total, '解锁检测开始', unlocked)
-    await runLimited(nodes, concurrency, async (candidate) => {
-      for (const platform of platforms) {
-        this.ensureNotCancelled(runId)
-        await this.pausePoint(runId)
-        const current = this.getCandidateNode(candidate)
-        if (!current) {
-          done += 1
-          this.progress(runId, 'running', 'unlock', done, total, '解锁检测中', unlocked)
-          continue
-        }
-        this.startProgressNode(runId, candidate, `unlock:${platform}`)
-        this.progress(runId, 'running', 'unlock', done, total, '解锁检测中', unlocked)
-        const unlock: UnlockMap = { ...current.unlock }
-        let detail: string | undefined
-        let region: string | null | undefined
-        let available = false
-        try {
-          const result = await this.services.probe.testUnlock(current, platform, timeoutMs, this.signal(runId))
-          unlock[platform] = result
-          available = result.available
-          detail = result.detail
-          region = result.region
-          if (result.available) unlocked[platform] = (unlocked[platform] ?? 0) + 1
-        } catch (error) {
-          if (this.isCancelled(runId, error)) throw new TaskCancelledError()
-          detail = error instanceof Error ? error.message : String(error)
-          unlock[platform] = {
-            available: false,
-            detail,
-            checkedAt: nowIso()
+
+    if (this.services.probe.testUnlockMany) {
+      const byId = new Map(nodes.map((candidate) => [candidate.node.id, candidate]))
+      await this.services.probe.testUnlockMany(
+        nodes.map((candidate) => candidate.node),
+        platforms,
+        timeoutMs,
+        concurrency,
+        this.signal(runId),
+        async (node, platform, result) => {
+          this.ensureNotCancelled(runId)
+          await this.pausePoint(runId)
+          const candidate = byId.get(node.id)
+          if (!candidate) return
+          const current = this.getCandidateNode(candidate)
+          if (current) {
+            const unlock: UnlockMap = { ...current.unlock, [platform]: result }
+            if (result.available) unlocked[platform] = (unlocked[platform] ?? 0) + 1
+            this.updateCandidateProbe(candidate, {
+              unlock,
+              lastTestedAt: nowIso()
+            })
           }
-        } finally {
-          this.updateCandidateProbe(candidate, {
-            unlock,
-            lastTestedAt: nowIso()
-          })
-          this.finishProgressNode(runId, candidate, `unlock:${platform}`, available ? 'success' : 'failed', {
+          this.finishProgressNode(runId, candidate, `unlock:${platform}`, result.available ? 'success' : 'failed', {
             platform,
-            unlockAvailable: available,
-            region,
-            detail
+            unlockAvailable: result.available,
+            region: result.region,
+            detail: result.detail
           })
           done += 1
           this.progress(runId, 'running', 'unlock', done, total, '解锁检测中', unlocked)
+        },
+        async (node, platform, active) => {
+          const candidate = byId.get(node.id)
+          if (!candidate) return
+          if (active) {
+            this.startProgressNode(runId, candidate, `unlock:${platform}`)
+            this.progress(runId, 'running', 'unlock', done, total, '解锁检测中', unlocked)
+          } else {
+            this.clearActiveProgressNode(runId, candidate.node.id)
+          }
         }
-      }
-    }, () => this.isCancelled(runId))
+      )
+    } else {
+      await runLimited(nodes, concurrency, async (candidate) => {
+        for (const platform of platforms) {
+          this.ensureNotCancelled(runId)
+          await this.pausePoint(runId)
+          const current = this.getCandidateNode(candidate)
+          if (!current) {
+            done += 1
+            this.progress(runId, 'running', 'unlock', done, total, '解锁检测中', unlocked)
+            continue
+          }
+          this.startProgressNode(runId, candidate, `unlock:${platform}`)
+          this.progress(runId, 'running', 'unlock', done, total, '解锁检测中', unlocked)
+          const unlock: UnlockMap = { ...current.unlock }
+          let detail: string | undefined
+          let region: string | null | undefined
+          let available = false
+          try {
+            const result = await this.services.probe.testUnlock(current, platform, timeoutMs, this.signal(runId))
+            unlock[platform] = result
+            available = result.available
+            detail = result.detail
+            region = result.region
+            if (result.available) unlocked[platform] = (unlocked[platform] ?? 0) + 1
+          } catch (error) {
+            if (this.isCancelled(runId, error)) throw new TaskCancelledError()
+            detail = error instanceof Error ? error.message : String(error)
+            unlock[platform] = {
+              available: false,
+              detail,
+              checkedAt: nowIso()
+            }
+          } finally {
+            this.updateCandidateProbe(candidate, {
+              unlock,
+              lastTestedAt: nowIso()
+            })
+            this.finishProgressNode(runId, candidate, `unlock:${platform}`, available ? 'success' : 'failed', {
+              platform,
+              unlockAvailable: available,
+              region,
+              detail
+            })
+            done += 1
+            this.progress(runId, 'running', 'unlock', done, total, '解锁检测中', unlocked)
+          }
+        }
+      }, () => this.isCancelled(runId))
+    }
+
+    this.renumberCandidates(nodes)
     this.patchStats(runId, { unlock: unlocked })
   }
 
   private renumberCandidates(candidates: ProbeCandidate[]): void {
     const groups = new Map<string, ProbeCandidate[]>()
     for (const candidate of candidates.filter((item) => item.node.alive)) {
-      const countryName = candidate.node.countryName || candidate.node.countryCode || '未知'
-      const group = groups.get(countryName)
+      const code = candidate.node.countryCode?.toUpperCase()
+      const countryName = candidate.node.countryName || (code ? countryNameFromCode(code) : null) || '未知'
+      const flag = code && /^[A-Z]{2}$/.test(code)
+        ? String.fromCodePoint(...code.split('').map((c) => 0x1f1e6 + c.charCodeAt(0) - 65))
+        : '🌐'
+      const groupKey = `${flag} ${countryName}`
+      const group = groups.get(groupKey)
       if (group) {
         group.push(candidate)
       } else {
-        groups.set(countryName, [candidate])
+        groups.set(groupKey, [candidate])
       }
     }
-    for (const [countryName, group] of groups.entries()) {
-      const sorted = group.sort((a, b) => (a.node.latencyMs ?? 999999) - (b.node.latencyMs ?? 999999))
+    for (const [label, group] of groups.entries()) {
+      const sorted = group.sort((a, b) => this.speedCandidateScore(b) - this.speedCandidateScore(a))
       sorted.forEach((candidate, index) => {
         const node = candidate.node
-        const base = `${countryName}-${String(index + 1).padStart(2, '0')}`
-        const speed = node.speedBps && node.speedBps > 0 ? `-${toMBps(node.speedBps)}MB/s` : ''
-        this.updateCandidateProbe(candidate, {
-          displayName: `${base}${speed}`
-        })
+        const tags: string[] = []
+        if (node.unlock?.openai?.available) tags.push('AI')
+        if (node.unlock?.netflix?.available) tags.push('NF')
+        if (node.unlock?.disney?.available) tags.push('D+')
+        if (node.unlock?.youtube?.available) tags.push('YT')
+        const unlockPart = tags.length ? ` [${tags.join('·')}]` : ''
+        const speedPart = node.speedBps && node.speedBps > 0 ? ` ${toMBps(node.speedBps)}MB/s` : ''
+        const displayName = `${label}-${String(index + 1).padStart(2, '0')}${unlockPart}${speedPart}`
+        this.updateCandidateProbe(candidate, { displayName })
       })
     }
   }
@@ -657,11 +720,16 @@ export class TaskQueue {
   private async resolveNodeCountry(
     node: NodeEntity,
     exitIp: string | null,
+    countryHint?: string | null,
     signal?: AbortSignal
   ): Promise<{ countryCode: string | null; countryName: string | null }> {
     const settings = this.services.store.getSettings()
     const geo = await this.services.geoip.lookup(exitIp, settings.geoip, signal)
     if (geo.countryCode) return geo
+    if (countryHint && /^[A-Za-z]{2}$/.test(countryHint)) {
+      const code = countryHint.toUpperCase()
+      return { countryCode: code, countryName: countryNameFromCode(code) || code }
+    }
     if (!exitIp && net.isIP(node.server)) {
       const serverGeo = await this.services.geoip.lookup(node.server, settings.geoip, signal)
       if (serverGeo.countryCode) return serverGeo
@@ -689,18 +757,14 @@ export class TaskQueue {
       lastTestedAt: nowIso()
     }
     if (candidate.origin === 'pool' && candidate.poolId) {
-      this.services.store.updateReusableNodeProbe(candidate.poolId, {
-        node: {
-          alive: false,
-          latencyMs: null,
-          speedBps: null,
-          speedQualified: false,
-          lastTestedAt: nowIso()
-        }
-      })
+      this.services.store.recordPoolAliveFailure(candidate.poolId)
       return
     }
-    this.services.store.deleteNode(candidate.node.id)
+    const reusable = this.services.store.getReusableNodeByFingerprint(candidate.node.fingerprint)
+    if (reusable) {
+      this.services.store.recordPoolAliveFailure(reusable.poolId)
+    }
+    this.services.store.deleteCurrentNodeOnly(candidate.node.id)
   }
 
   private getCandidatesForParams(params: Record<string, unknown>, aliveOnly: boolean): ProbeCandidate[] {

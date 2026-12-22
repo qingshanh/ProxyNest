@@ -76,23 +76,22 @@ const defaultNodeFileNames = new Set([
 ])
 
 const defaultGithubQueries = [
-  'clash subscription',
   'clash meta subscription',
-  'v2ray subscription',
-  'vless trojan subscription',
-  'mihomo subscription',
-  'proxy provider yaml',
-  'free clash subscription',
+  'hysteria2 vless reality subscription',
+  'v2ray aggregator clash',
+  'vless trojan hysteria2 nodes',
+  'mihomo proxy provider yaml',
+  'free clash yaml subscription',
   'free v2ray subscription',
-  'clash nodes',
-  'v2ray nodes',
+  'clash subscription',
+  'v2ray subscription',
   '免费 节点 订阅',
   'clash 订阅',
   'v2ray 订阅'
 ]
 
 const nodePathPattern =
-  /(^|\/)(?:all|base64|clash|clash[-_]?meta|mihomo|node|nodes|proxy|proxies|provider|providers|share|sub|subs|subscribe|subscription|v2ray|v2rayn|list|list_raw)(?:[-_.a-z0-9]*)?\.(?:txt|json|ya?ml)$/i
+  /(^|\/)(?:all|base64|clash|clash[-_]?meta|mihomo|node|nodes|proxy|proxies|provider|providers|share|sub|subs|subscribe|subscription|v2ray|v2rayn|eternity|list|list_raw|mixed)(?:[-_.a-z0-9]*)?\.(?:txt|json|ya?ml)?$/i
 
 const ignoredPathPattern =
   /(^|\/)(?:readme|license|package-lock|pnpm-lock|yarn.lock|docker-compose|tsconfig|vite\.config|webpack\.config)(?:\.|$)/i
@@ -106,15 +105,63 @@ const curatedSourceSeeds: CuratedSourceSeed[] = [
   },
   {
     id: 'au1rxx_subscriptions',
-    name: 'Au1rxx Free VPN Subscriptions',
-    url: 'https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/clash.yaml',
+    name: 'Au1rxx Free VPN (实测精选)',
+    url: 'https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/clash.yaml',
     sourceUrl: 'https://github.com/Au1rxx/free-vpn-subscriptions'
   },
   {
     id: 'ermaozi_subscribe',
     name: 'Ermaozi Subscribe',
-    url: 'https://github.com/ermaozi/get_subscribe/raw/refs/heads/main/subscribe/clash.yml',
+    url: 'https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/clash.yml',
     sourceUrl: 'https://github.com/ermaozi/get_subscribe'
+  },
+  {
+    id: 'pawdroid_free',
+    name: 'Pawdroid Free Servers',
+    url: 'https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub',
+    sourceUrl: 'https://github.com/Pawdroid/Free-servers'
+  },
+  {
+    id: 'mahdibland_eternity',
+    name: 'Mahdibland Eternity (已测活)',
+    url: 'https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.yml',
+    sourceUrl: 'https://github.com/mahdibland/V2RayAggregator'
+  },
+  {
+    id: 'peasoft_nomorewalls',
+    name: 'NoMoreWalls 聚合池',
+    url: 'https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list.yml',
+    sourceUrl: 'https://github.com/peasoft/NoMoreWalls'
+  },
+  {
+    id: 'barry_far_v2ray',
+    name: 'Barry-Far V2ray Config',
+    url: 'https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt',
+    sourceUrl: 'https://github.com/barry-far/V2ray-Config'
+  },
+  {
+    id: 'ripaojiedian_freenode',
+    name: 'Ripaojiedian Freenode',
+    url: 'https://raw.githubusercontent.com/ripaojiedian/freenode/main/clash',
+    sourceUrl: 'https://github.com/ripaojiedian/freenode'
+  },
+  {
+    id: 'vxiaov_free_proxies',
+    name: 'Vxiaov Clash Provider',
+    url: 'https://raw.githubusercontent.com/vxiaov/free_proxies/main/clash/clash.provider.yaml',
+    sourceUrl: 'https://github.com/vxiaov/free_proxies'
+  },
+  {
+    id: 'go4sharing_sub',
+    name: 'Go4Sharing 精选',
+    url: 'https://raw.githubusercontent.com/go4sharing/sub/main/sub.yaml',
+    sourceUrl: 'https://github.com/go4sharing/sub'
+  },
+  {
+    id: 'surfboard_tgparse',
+    name: 'Surfboard TGParse 聚合',
+    url: 'https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/mixed',
+    sourceUrl: 'https://github.com/Surfboardv2ray/TGParse'
   }
 ]
 
@@ -122,6 +169,24 @@ const formatBytes = (bytes: number): string => {
   if (bytes >= 1024 * 1024) return `${Math.round((bytes / 1024 / 1024) * 10) / 10} MB`
   if (bytes >= 1024) return `${Math.round((bytes / 1024) * 10) / 10} KB`
   return `${bytes} B`
+}
+
+const preprocessFetchedText = (text: string): string => {
+  const trimmed = text.trim()
+  if (!/^<!doctype html|^<html/i.test(trimmed)) return text
+  const normalizedHtml = trimmed
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|code|pre|span|td)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+  const matches = normalizedHtml.match(
+    /(?:vmess|vless|trojan|ss|ssr|hysteria2|hy2|hysteria|tuic|socks5|anytls|wireguard|wg):\/\/[^\s"'<>\\]+/gi
+  )
+  return matches?.length ? matches.join('\n') : text
 }
 
 export class SubscriptionService {
@@ -234,7 +299,8 @@ export class SubscriptionService {
     let deleted = 0
     const sourceDedupeBefore = this.dedupeSources()
     this.store.clearCurrentNodes()
-    for (const sourceSnapshot of this.store.listSources().filter((item) => item.enabled)) {
+    const enabledSources = this.store.listSources().filter((item) => item.enabled)
+    await runLimited(enabledSources, Math.min(6, Math.max(1, enabledSources.length)), async (sourceSnapshot) => {
       throwIfAborted(signal)
       try {
         const normalized = this.normalizeInputUrl(sourceSnapshot.url)
@@ -256,7 +322,7 @@ export class SubscriptionService {
         failed += 1
         if (!this.store.getSource(sourceSnapshot.id)) deleted += 1
       }
-    }
+    }, () => Boolean(signal?.aborted))
     const sourceDedupeAfter = this.dedupeSources()
     const dedupe = this.store.dedupe(this.store.getSettings().dedupe.defaultMode)
     return {
@@ -336,12 +402,17 @@ export class SubscriptionService {
 
   async discoverDirectorySources(signal?: AbortSignal): Promise<DirectoryDiscoveryResult> {
     throwIfAborted(signal)
-    const sourceDedupe = this.dedupeSources()
+    const proxyPrefix = this.store.getSettings().github.rawProxyPrefix
+    const sourceDedupe = this.dedupeSources(proxyPrefix)
+    const existingRawUrls = this.existingRawUrlSet(proxyPrefix)
     const existingUrls = new Set(this.store.listSources().map((source) => source.url.trim().toLowerCase()))
     const failed: Array<{ url: string; error: string }> = []
     const candidates = curatedSourceSeeds
       .map((seed) => ({ ...seed, normalizedUrl: this.normalizeInputUrl(seed.url).url }))
-      .filter((seed) => !existingUrls.has(seed.normalizedUrl.toLowerCase()))
+      .filter((seed) => {
+        const raw = stripGithubRawProxyPrefix(seed.normalizedUrl, proxyPrefix)
+        return !existingUrls.has(seed.normalizedUrl.toLowerCase()) && !existingRawUrls.has(raw)
+      })
 
     const validated: Array<(CuratedSourceSeed & { normalizedUrl: string })> = []
 
@@ -364,8 +435,8 @@ export class SubscriptionService {
     for (const candidate of validated) {
       throwIfAborted(signal)
       try {
-        const source = await this.refreshUrl(candidate.normalizedUrl, `${candidate.name}: ${this.shortSourceLabel(candidate.normalizedUrl)}`, {
-          originalUrl: candidate.sourceUrl,
+        const source = await this.refreshUrl(candidate.normalizedUrl, candidate.name, {
+          originalUrl: candidate.url,
           discoveredBy: `curated:${candidate.id}`
         }, signal)
         sources.push(source)
@@ -377,7 +448,7 @@ export class SubscriptionService {
       }
     }
 
-    const sourceDedupeAfter = this.dedupeSources()
+    const sourceDedupeAfter = this.dedupeSources(proxyPrefix)
     this.store.dedupe(this.store.getSettings().dedupe.defaultMode)
     return {
       searchedPages: curatedSourceSeeds.length,
@@ -419,7 +490,7 @@ export class SubscriptionService {
         this.config.subscriptionMaxNodesPerSource,
         options.maxNodes ?? this.config.subscriptionMaxNodesPerSource
       )
-      const parsed = parseSubscriptionContent(text, sourceId, { maxNodes })
+      const parsed = parseSubscriptionContent(preprocessFetchedText(text), sourceId, { maxNodes })
       if (parsed.truncated) {
         throw new Error(`订阅节点数量超过上限 ${maxNodes} 个，请拆分订阅或调高 SUBSCRIPTION_MAX_NODES_PER_SOURCE / SUBSCRIPTION_MAX_NODES_PER_BATCH`)
       }
@@ -432,13 +503,13 @@ export class SubscriptionService {
           valid: false,
           nodeCount: 0,
           typeSummary: {},
-          lastError: 'no supported nodes found',
+          lastError: '未解析出有效节点（可能为空订阅、HTML 拦截页或格式不支持）',
           autoDeleteFailedFetches: options.autoDeleteFailedFetches,
           discoveredBy: options.discoveredBy,
           contentSignature: null
         })
         this.store.deleteSourceIfExceededFailures(source.id)
-        throw new Error(source.lastError || 'no supported nodes found')
+        throw new Error(source.lastError || '未解析出有效节点')
       }
       const source = this.store.upsertSource({
         id: sourceId,
@@ -456,7 +527,7 @@ export class SubscriptionService {
       this.store.upsertNodes(source.id, parsed.nodes)
       return this.store.getSource(source.id)!
     } catch (error) {
-      if (error instanceof Error && error.message === 'no supported nodes found') throw error
+      if (error instanceof Error && error.message.startsWith('未解析出有效节点')) throw error
       const source = this.store.upsertSource({
         id: sourceId,
         name: name ?? null,
@@ -650,15 +721,25 @@ export class SubscriptionService {
     signal?: AbortSignal
   ): Promise<ValidatedGithubCandidate[]> {
     const valid: ValidatedGithubCandidate[] = []
+    const modernProtocols = new Set(['vless', 'hysteria2', 'tuic', 'trojan', 'anytls', 'wireguard'])
     await runLimited(rawUrls, concurrency, async (rawUrl) => {
       throwIfAborted(signal)
       const proxied = applyGithubRawProxy(rawUrl, proxyPrefix)
       try {
         const text = await this.fetchText(proxied, 15000, {}, signal)
-        const parsed = parseSubscriptionContent(text, 'github_probe', { maxNodes: 50 })
-        const diversity = Object.keys(parsed.typeSummary).length
-        const score = parsed.nodes.length * 10 + diversity * 20
-        if (parsed.nodes.length > 0) valid.push({ url: rawUrl, score })
+        const parsed = parseSubscriptionContent(text, 'github_probe', { maxNodes: 300 })
+        if (parsed.nodes.length === 0) return
+        const protocols = Object.keys(parsed.typeSummary)
+        const modernCount = protocols
+          .filter((p) => modernProtocols.has(p))
+          .reduce((sum, p) => sum + (parsed.typeSummary[p] ?? 0), 0)
+        // Reject raw HTTP/SOCKS-only proxy scrapes with no real encrypted proxy protocols
+        if (modernCount === 0 && !parsed.typeSummary.vmess && !parsed.typeSummary.ss) return
+        const diversity = protocols.length
+        const cappedCountScore = Math.min(200, parsed.nodes.length) * 4
+        const modernRatioScore = Math.round((modernCount / parsed.nodes.length) * 300)
+        const score = cappedCountScore + diversity * 30 + modernRatioScore
+        valid.push({ url: rawUrl, score })
       } catch {
         throwIfAborted(signal)
         // Ignore invalid candidates; the result summary reports only URLs that survived validation.

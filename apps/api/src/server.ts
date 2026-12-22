@@ -97,7 +97,7 @@ const buildDefaultFullParams = (store: Store, body: Record<string, unknown>): Fu
       concurrency: settings.concurrency.speedRecommended,
       minMBps: settings.reusablePool.minSpeedMBps,
       targetCount: 30,
-      testUrl: 'https://speed.cloudflare.com/__down?bytes=1048576',
+      testUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
       timeoutMs: timeouts.speedMs,
       ...speedBody
     },
@@ -241,7 +241,7 @@ const main = async (): Promise<void> => {
         concurrency: settings.concurrency.speedRecommended,
         minMBps: settings.reusablePool.minSpeedMBps,
         targetCount: 30,
-        testUrl: 'https://speed.cloudflare.com/__down?bytes=1048576',
+        testUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
         timeoutMs: settings.probeTimeouts.speedMs,
         notifyTelegram
       }
@@ -363,12 +363,21 @@ const main = async (): Promise<void> => {
     const params = z.object({ id: z.string() }).parse(request.params)
     const body = z.object({
       name: z.string().optional(),
+      url: z.string().url().max(4096).optional(),
       enabled: z.boolean().optional(),
       autoDeleteFailedFetches: z.number().int().min(0).nullable().optional()
     }).parse(request.body)
     const source = store.updateSource(params.id, body)
     if (!source) throw new HttpError(404, 'NOT_FOUND', '订阅不存在')
     return sendOk(reply, source)
+  })
+
+  app.post('/api/subscriptions/batch-delete', async (request, reply) => {
+    const body = z.object({
+      ids: z.array(z.string().min(1)).min(1).max(500)
+    }).parse(request.body)
+    const deleted = store.deleteSourcesBatch(body.ids)
+    return sendOk(reply, { deleted })
   })
 
   app.delete('/api/subscriptions/:id', async (request, reply) => {
@@ -472,7 +481,7 @@ const main = async (): Promise<void> => {
       concurrency: 1,
       minMBps: settings.reusablePool.minSpeedMBps,
       targetCount: 1,
-      testUrl: 'https://speed.cloudflare.com/__down?bytes=1048576',
+      testUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
       timeoutMs: settings.probeTimeouts.speedMs,
       notifyTelegram: notifyTelegramFor(store, 'speed'),
       ...bodyOrEmpty(request)
@@ -492,6 +501,7 @@ const main = async (): Promise<void> => {
       alive: z.enum(['true', 'false']).optional(),
       protocol: z.string().optional(),
       country: z.string().optional(),
+      unlock: z.string().optional(),
       minSpeedMBps: z.coerce.number().optional(),
       format: z.enum(['clash', 'v2ray']).default('clash')
     }).parse(request.query)
@@ -499,10 +509,12 @@ const main = async (): Promise<void> => {
       alive: query.alive == null ? true : query.alive === 'true',
       protocol: query.protocol,
       country: query.country,
+      unlock: query.unlock,
       minSpeedMBps: query.minSpeedMBps
     })
+    const smartTemplate = store.getSettings().export.smartClashTemplate
     const content = query.format === 'clash'
-      ? exportClashSubscription(nodes)
+      ? exportClashSubscription(nodes, { smartTemplate })
       : exportV2raySubscription(nodes)
     const filename = `proxynest-nodes.${query.format === 'clash' ? 'yaml' : 'txt'}`
     reply.header('Content-Type', 'application/octet-stream')
@@ -578,8 +590,9 @@ const main = async (): Promise<void> => {
       keepForReprobe: query.keepForReprobe == null ? undefined : query.keepForReprobe === 'true',
       country: query.country
     })
+    const smartTemplate = store.getSettings().export.smartClashTemplate
     const content = query.format === 'clash'
-      ? exportClashSubscription(nodes)
+      ? exportClashSubscription(nodes, { smartTemplate })
       : exportV2raySubscription(nodes)
     const filename = `proxynest-reusable.${query.format === 'clash' ? 'yaml' : 'txt'}`
     reply.header('Content-Type', 'application/octet-stream')
@@ -612,7 +625,7 @@ const main = async (): Promise<void> => {
       concurrency: settings.concurrency.speedRecommended,
       minMBps: settings.reusablePool.minSpeedMBps,
       targetCount: 30,
-      testUrl: 'https://speed.cloudflare.com/__down?bytes=1048576',
+      testUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
       timeoutMs: settings.probeTimeouts.speedMs,
       notifyTelegram: notifyTelegramFor(store, 'speed'),
       ...bodyOrEmpty(request)
@@ -777,6 +790,13 @@ const main = async (): Promise<void> => {
     const next = store.patchSettings(body)
     store.pruneRunsByAge(next.schedule.runHistoryRetentionDays)
     applySchedule()
+    if (body.export && typeof body.export === 'object') {
+      try {
+        artifacts.generateStandardArtifacts()
+      } catch {
+        // Non-fatal if artifacts cannot be regenerated immediately.
+      }
+    }
     return sendOk(reply, {
       ...store.getPublicSettings(),
       telegram: {

@@ -124,13 +124,18 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify({ items, dedupeMode })
       }),
-    update: (id: string, patch: { name?: string; enabled?: boolean; autoDeleteFailedFetches?: number | null }) =>
+    update: (id: string, patch: { name?: string; url?: string; enabled?: boolean; autoDeleteFailedFetches?: number | null }) =>
       this.request<SourceEntity>(`/api/subscriptions/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(patch)
       }),
     delete: (id: string) =>
       this.request<boolean>(`/api/subscriptions/${id}`, { method: 'DELETE' }),
+    batchDelete: (ids: string[]) =>
+      this.request<{ deleted: number }>('/api/subscriptions/batch-delete', {
+        method: 'POST',
+        body: JSON.stringify({ ids })
+      }),
     refresh: (id: string) =>
       this.request<SourceEntity>(`/api/subscriptions/${id}/refresh`, { method: 'POST' }),
     refreshAll: () =>

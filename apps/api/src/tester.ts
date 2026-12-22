@@ -6,18 +6,21 @@ import { fetch as undiciFetch, ProxyAgent } from 'undici'
 import YAML from 'yaml'
 import type { AppConfig } from './config'
 import { toClashProxy } from './codec'
-import type { AppSettings, NodeEntity, SecurityCheck, UnlockPlatform, UnlockResult } from './types'
+import type { AppSettings, NodeEntity, ProxyProtocol, SecurityCheck, UnlockPlatform, UnlockResult } from './types'
 import { abortError, newId, nowIso, runLimited, throwIfAborted, withTimeoutSignal } from './utils'
 
 export type AliveProbe = {
   alive: boolean
   latencyMs: number | null
   exitIp: string | null
+  countryHint?: string | null
+  security?: SecurityCheck
   detail?: string
 }
 
 export type SpeedProbe = {
   bps: number
+  ttfbMs?: number
   detail?: string
   security?: SecurityCheck
 }
@@ -45,6 +48,15 @@ export interface ProbeEngine {
     shouldStop?: () => boolean
   ): Promise<void>
   testUnlock(node: NodeEntity, platform: UnlockPlatform, timeoutMs: number, signal?: AbortSignal): Promise<UnlockResult>
+  testUnlockMany?(
+    nodes: NodeEntity[],
+    platforms: UnlockPlatform[],
+    timeoutMs: number,
+    concurrency: number,
+    signal: AbortSignal | undefined,
+    onResult: (node: NodeEntity, platform: UnlockPlatform, result: UnlockResult) => Promise<void> | void,
+    onActive?: (node: NodeEntity, platform: UnlockPlatform, active: boolean) => Promise<void> | void
+  ): Promise<void>
 }
 
 export const createProbeEngine = (config: AppConfig, getSettings: () => AppSettings): ProbeEngine => {
@@ -52,36 +64,14 @@ export const createProbeEngine = (config: AppConfig, getSettings: () => AppSetti
   return new TcpFallbackProbeEngine()
 }
 
-const errorMessage = (error: unknown): string => {
-  return error instanceof Error ? error.message : String(error)
-}
-
-const isAbortError = (error: unknown): boolean => {
-  return error instanceof Error && error.name === 'AbortError'
-}
-
-const readSampleBytes = async (res: Response, maxBytes: number): Promise<number> => {
-  if (!res.body) {
-    const buffer = await res.arrayBuffer()
-    return Math.min(buffer.byteLength, maxBytes)
-  }
-  const reader = res.body.getReader()
-  let received = 0
-  try {
-    while (received < maxBytes) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value) continue
-      received += Math.min(value.byteLength, maxBytes - received)
-    }
-    if (received >= maxBytes) await reader.cancel().catch(() => undefined)
-    return received
-  } finally {
-    reader.releaseLock()
-  }
-}
-
+const UDP_ONLY_PROTOCOLS = new Set<ProxyProtocol>(['hysteria', 'hysteria2', 'tuic', 'wireguard'])
+const OPENAI_BLOCKED_COUNTRIES = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'IR', 'KP', 'SY', 'CU'])
+const YOUTUBE_BLOCKED_COUNTRIES = new Set(['CN', 'RU', 'BY', 'KP', 'IR'])
 const tlsRiskPattern = /certificate|cert_|self.?signed|unable to verify|tls|ssl|x509|handshake|ERR_CERT/i
+
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+const isAbortError = (error: unknown): boolean => error instanceof Error && error.name === 'AbortError'
 
 const securityFromError = (error: unknown): SecurityCheck | undefined => {
   const detail = errorMessage(error)
@@ -93,54 +83,375 @@ const securityFromError = (error: unknown): SecurityCheck | undefined => {
   }
 }
 
-const checkHttpsSecurityViaProxy = async (
+const tcpReachable = (host: string, port: number, timeoutMs: number, signal?: AbortSignal): Promise<{ ok: boolean; latencyMs: number | null }> => {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError())
+      return
+    }
+    const started = Date.now()
+    const socket = net.createConnection({ host, port })
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+    }
+    const abort = () => {
+      cleanup()
+      socket.destroy()
+      reject(abortError())
+    }
+    const timer = setTimeout(() => {
+      cleanup()
+      socket.destroy()
+      resolve({ ok: false, latencyMs: null })
+    }, timeoutMs)
+    signal?.addEventListener('abort', abort, { once: true })
+    socket.once('connect', () => {
+      cleanup()
+      socket.destroy()
+      resolve({ ok: true, latencyMs: Date.now() - started })
+    })
+    socket.once('error', () => {
+      cleanup()
+      resolve({ ok: false, latencyMs: null })
+    })
+  })
+}
+
+/**
+ * Download sample bytes over a streaming HTTP response and measure pure transfer throughput after headers/first chunk.
+ */
+const readTimedDownloadSample = async (
+  res: Response,
+  headersAt: number,
+  requestStart: number,
+  maxBytes: number,
+  maxWindowMs: number,
+  signal?: AbortSignal
+): Promise<{ bps: number; ttfbMs: number }> => {
+  const ttfbMs = Math.max(1, headersAt - requestStart)
+  if (!res.body) {
+    const buffer = await res.arrayBuffer()
+    const received = Math.min(buffer.byteLength, maxBytes)
+    const elapsedSec = Math.max(0.05, (Date.now() - headersAt) / 1000)
+    return { bps: Math.round(received / elapsedSec), ttfbMs }
+  }
+  const reader = res.body.getReader()
+  let received = 0
+  let firstChunkAt = 0
+  let firstChunkBytes = 0
+  const deadline = headersAt + maxWindowMs
+  try {
+    while (received < maxBytes) {
+      throwIfAborted(signal)
+      const now = Date.now()
+      if (received > 0 && now >= deadline) break
+      const remainingMs = Math.max(200, deadline - now)
+      const readResult = await Promise.race([
+        reader.read(),
+        new Promise<{ done: true; value: undefined }>((resolve) => setTimeout(() => resolve({ done: true, value: undefined }), remainingMs))
+      ])
+      if (readResult.done) break
+      const value = readResult.value
+      if (!value || !value.byteLength) continue
+      const take = Math.min(value.byteLength, maxBytes - received)
+      if (firstChunkAt === 0) {
+        firstChunkAt = Date.now()
+        firstChunkBytes = take
+      }
+      received += take
+      if (Date.now() >= deadline) break
+    }
+    await reader.cancel().catch(() => undefined)
+  } finally {
+    reader.releaseLock()
+  }
+
+  const endAt = Date.now()
+  if (received <= 0) return { bps: 0, ttfbMs }
+
+  // Exclude first-chunk arrival jitter when sustained streaming occurred (>= 250ms and > first chunk)
+  const sustainedMs = endAt - firstChunkAt
+  if (firstChunkAt > 0 && received > firstChunkBytes && sustainedMs >= 250) {
+    const sustainedBytes = received - firstChunkBytes
+    return {
+      bps: Math.round(sustainedBytes / (sustainedMs / 1000)),
+      ttfbMs
+    }
+  }
+  const fallbackSec = Math.max(0.05, (endAt - headersAt) / 1000)
+  return {
+    bps: Math.round(received / fallbackSec),
+    ttfbMs
+  }
+}
+
+const browserHeaders = (): Record<string, string> => ({
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7',
+  'Accept-Language': 'en-US,en;q=0.9'
+})
+
+const fetchViaMixedPort = async (
+  mixedPort: number,
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  headers: Record<string, string> = browserHeaders()
+): Promise<{ status: number; finalUrl: string; text: string }> => {
+  throwIfAborted(signal)
+  const agent = new ProxyAgent(`http://127.0.0.1:${mixedPort}`)
+  try {
+    const res = await undiciFetch(url, {
+      dispatcher: agent,
+      headers,
+      redirect: 'follow',
+      signal: withTimeoutSignal(timeoutMs, signal)
+    })
+    const text = await res.text()
+    return { status: res.status, finalUrl: res.url || url, text }
+  } finally {
+    await agent.close().catch(() => undefined)
+  }
+}
+
+const probeTraceViaPort = async (
   mixedPort: number,
   timeoutMs: number,
   signal?: AbortSignal
-): Promise<SecurityCheck> => {
-  const endpoints = [
-    {
-      url: 'https://www.gstatic.com/generate_204',
-      ok: (status: number, text: string) => [204, 200].includes(status) && text.length < 512
-    },
+): Promise<{ exitIp: string | null; countryHint: string | null; security?: SecurityCheck }> => {
+  const endpoints: Array<{
+    url: string
+    parse: (text: string, status: number) => { exitIp: string | null; countryHint: string | null; valid: boolean }
+  }> = [
     {
       url: 'https://www.cloudflare.com/cdn-cgi/trace',
-      ok: (status: number, text: string) => status >= 200 && status < 300 && /^ip=/m.test(text)
-    }
-  ]
-  let lastDetail = ''
-  let sawCertificateError = false
-  for (const endpoint of endpoints) {
-    throwIfAborted(signal)
-    const agent = new ProxyAgent(`http://127.0.0.1:${mixedPort}`)
-    try {
-      const res = await undiciFetch(endpoint.url, {
-        dispatcher: agent,
-        signal: withTimeoutSignal(Math.min(timeoutMs, 5000), signal)
-      })
-      const text = res.status === 204 ? '' : await res.text()
-      if (endpoint.ok(res.status, text)) {
-        return {
-          risk: 'safe',
-          detail: `HTTPS probe ok: ${endpoint.url} HTTP ${res.status}`,
-          checkedAt: nowIso()
+      parse: (text, status) => {
+        const ip = /^ip=(.+)$/m.exec(text)?.[1]?.trim() || null
+        const loc = /^loc=([A-Z]{2})$/m.exec(text)?.[1]?.trim() || null
+        return { exitIp: ip, countryHint: loc, valid: status >= 200 && status < 300 && Boolean(ip) }
+      }
+    },
+    {
+      url: 'https://api.ipify.org?format=json',
+      parse: (text, status) => {
+        try {
+          const ip = (JSON.parse(text) as { ip?: string }).ip || null
+          return { exitIp: ip, countryHint: null, valid: status >= 200 && status < 300 && Boolean(ip) }
+        } catch {
+          return { exitIp: null, countryHint: null, valid: false }
         }
       }
-      lastDetail = `unexpected HTTPS probe response from ${endpoint.url}: HTTP ${res.status}`
+    }
+  ]
+
+  let sawTlsError: SecurityCheck | undefined
+  for (const endpoint of endpoints) {
+    throwIfAborted(signal)
+    try {
+      const res = await fetchViaMixedPort(mixedPort, endpoint.url, timeoutMs, signal)
+      const parsed = endpoint.parse(res.text, res.status)
+      if (parsed.valid) {
+        return {
+          exitIp: parsed.exitIp,
+          countryHint: parsed.countryHint,
+          security: {
+            risk: 'safe',
+            detail: `HTTPS trace ok via ${endpoint.url}`,
+            checkedAt: nowIso()
+          }
+        }
+      }
     } catch (error) {
-      const detail = errorMessage(error)
-      sawCertificateError ||= tlsRiskPattern.test(detail)
-      lastDetail = detail
-    } finally {
-      await agent.close().catch(() => undefined)
+      if (isAbortError(error) && signal?.aborted) throw error
+      sawTlsError = sawTlsError ?? securityFromError(error)
     }
   }
-  return {
-    risk: sawCertificateError ? 'suspicious' : 'unknown',
-    detail: sawCertificateError
-      ? `HTTPS certificate validation failed: ${lastDetail}`
-      : `HTTPS probe inconclusive: ${lastDetail}`,
-    checkedAt: nowIso()
+  return { exitIp: null, countryHint: null, security: sawTlsError }
+}
+
+const probeSpeedViaPort = async (
+  mixedPort: number,
+  testUrl: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<SpeedProbe> => {
+  throwIfAborted(signal)
+  const agent = new ProxyAgent(`http://127.0.0.1:${mixedPort}`)
+  try {
+    const requestStart = Date.now()
+    const res = await undiciFetch(testUrl, {
+      dispatcher: agent,
+      headers: browserHeaders(),
+      signal: withTimeoutSignal(timeoutMs, signal)
+    })
+    const headersAt = Date.now()
+    if (!res.ok) throw new Error(`speed test HTTP ${res.status}`)
+    const sampleWindowMs = Math.min(5000, Math.max(2500, timeoutMs - (headersAt - requestStart)))
+    const { bps, ttfbMs } = await readTimedDownloadSample(
+      res,
+      headersAt,
+      requestStart,
+      10 * 1024 * 1024,
+      sampleWindowMs,
+      signal
+    )
+    const isHttps = testUrl.toLowerCase().startsWith('https://')
+    return {
+      bps,
+      ttfbMs,
+      detail: `ttfb ${ttfbMs}ms`,
+      security: isHttps ? { risk: 'safe', detail: `HTTPS speedtest ok`, checkedAt: nowIso() } : undefined
+    }
+  } catch (error) {
+    if (isAbortError(error) && signal?.aborted) throw error
+    return {
+      bps: 0,
+      detail: errorMessage(error),
+      security: securityFromError(error)
+    }
+  } finally {
+    await agent.close().catch(() => undefined)
+  }
+}
+
+const probeUnlockViaPort = async (
+  mixedPort: number,
+  platform: UnlockPlatform,
+  targetUrl: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<UnlockResult> => {
+  const checkedAt = nowIso()
+  try {
+    if (platform === 'openai') {
+      const isDefaultChatGpt = /chatgpt\.com|openai\.com/i.test(targetUrl)
+      if (isDefaultChatGpt) {
+        const [traceRes, apiRes] = await Promise.allSettled([
+          fetchViaMixedPort(mixedPort, 'https://chatgpt.com/cdn-cgi/trace', Math.min(timeoutMs, 8000), signal),
+          fetchViaMixedPort(mixedPort, 'https://api.openai.com/v1/models', Math.min(timeoutMs, 8000), signal)
+        ])
+        let region: string | undefined
+        if (traceRes.status === 'fulfilled') {
+          region = /^loc=([A-Z]{2})$/m.exec(traceRes.value.text)?.[1]
+        }
+        if (region && OPENAI_BLOCKED_COUNTRIES.has(region)) {
+          return { available: false, region, detail: `blocked region ${region}`, checkedAt }
+        }
+        if (apiRes.status === 'fulfilled') {
+          const text = apiRes.value.text
+          const status = apiRes.value.status
+          const unsupported = /unsupported_country|not available in your country/i.test(text)
+          if (unsupported) {
+            return { available: false, region, detail: `API HTTP ${status} unsupported_country`, checkedAt }
+          }
+          if (status === 401 || (status >= 200 && status < 400)) {
+            return { available: true, region, detail: `API HTTP ${status}${region ? ` ${region}` : ''}`, checkedAt }
+          }
+        }
+      }
+
+      const res = await fetchViaMixedPort(mixedPort, targetUrl, timeoutMs, signal)
+      const region = /^loc=([A-Z]{2})$/m.exec(res.text)?.[1] ?? /loc=([A-Z]{2})/.exec(res.text)?.[1]
+      const hardFailure =
+        /unsupported|not available in your country|unable to load site|ERR_CONNECTION_CLOSED|this site can'?t be reached|无法访问此页面/i.test(
+          res.text
+        ) || (region ? OPENAI_BLOCKED_COUNTRIES.has(region) : false)
+      const cloudflareChallenge = /cloudflare|cf-chl|challenge-platform|turnstile|checking your browser/i.test(res.text)
+      const looksLikeChatGptPage = /chatgpt|openai|auth0|__next|challenge-platform|cf-wrapper/i.test(res.text)
+      const available =
+        !hardFailure &&
+        ((res.status >= 200 && res.status < 400 && (looksLikeChatGptPage || cloudflareChallenge)) ||
+          (res.status === 403 && cloudflareChallenge))
+      return {
+        available,
+        region,
+        detail: `HTTP ${res.status} ${targetUrl}${region ? ` ${region}` : ''}${hardFailure ? ' blocked' : cloudflareChallenge ? ' cf-challenge' : looksLikeChatGptPage ? ' ok-page' : ' unexpected'}`,
+        checkedAt
+      }
+    }
+
+    if (platform === 'youtube') {
+      const res = await fetchViaMixedPort(mixedPort, targetUrl, timeoutMs, signal)
+      const region =
+        /"INNERTUBE_CONTEXT_GL"\s*:\s*"([A-Z]{2})"/.exec(res.text)?.[1] ??
+        /"countryCode"\s*:\s*"([A-Z]{2})"/.exec(res.text)?.[1] ??
+        /gl=([A-Z]{2})/.exec(res.finalUrl)?.[1]
+      const blocked =
+        /premium is not available in your country|not available in your country/i.test(res.text) ||
+        (region ? YOUTUBE_BLOCKED_COUNTRIES.has(region) : false)
+      return {
+        available: res.status >= 200 && res.status < 400 && !blocked,
+        region,
+        detail: `HTTP ${res.status}${region ? ` ${region}` : ''}${blocked ? ' blocked' : ''}`,
+        checkedAt
+      }
+    }
+
+    if (platform === 'netflix') {
+      const isDefaultUrl = /netflix\.com\/title\/80018499/i.test(targetUrl)
+      const primaryUrl = isDefaultUrl ? 'https://www.netflix.com/title/70143836' : targetUrl
+      const res = await fetchViaMixedPort(mixedPort, primaryUrl, timeoutMs, signal)
+      const titleTag = /<title[^>]*>([^<]+)<\/title>/i.exec(res.text)?.[1] ?? ''
+      const region =
+        /netflix\.com\/([a-z]{2})(?:-[a-z]{2})?\//i.exec(res.finalUrl)?.[1]?.toUpperCase() ??
+        /"countryCode"\s*:\s*"([A-Z]{2})"/.exec(res.text)?.[1]
+      const geoBlocked =
+        res.status === 403 ||
+        /netflix\.com\/unsupported|nses-500|Oh no!|proxy|unblocker|not available in your country/i.test(res.text) ||
+        /Not Available/i.test(titleTag)
+
+      if (geoBlocked) {
+        return { available: false, region, detail: `HTTP ${res.status} geo-blocked`, checkedAt }
+      }
+      if (res.status >= 200 && res.status < 400 && /netflix/i.test(titleTag) && !/Pardon the interruption/i.test(res.text)) {
+        return { available: true, region, detail: `HTTP ${res.status} full${region ? ` ${region}` : ''}`, checkedAt }
+      }
+      // Fallback check for Netflix Originals-only unlock when non-original title returns 404
+      if (isDefaultUrl && res.status === 404) {
+        const origRes = await fetchViaMixedPort(mixedPort, 'https://www.netflix.com/title/80018499', timeoutMs, signal)
+        const origTitle = /<title[^>]*>([^<]+)<\/title>/i.exec(origRes.text)?.[1] ?? ''
+        const origBlocked =
+          origRes.status === 403 ||
+          /unsupported|Oh no!|Not Available/i.test(origTitle) ||
+          /Pardon the interruption/i.test(origRes.text)
+        const origOk = origRes.status >= 200 && origRes.status < 400 && !origBlocked
+        return {
+          available: origOk,
+          region,
+          detail: origOk ? `HTTP ${origRes.status} originals-only${region ? ` ${region}` : ''}` : `HTTP ${origRes.status} blocked`,
+          checkedAt
+        }
+      }
+      return {
+        available: false,
+        region,
+        detail: `HTTP ${res.status} ${res.status === 404 ? 'unavailable' : 'unexpected'}`,
+        checkedAt
+      }
+    }
+
+    // Disney+
+    const res = await fetchViaMixedPort(mixedPort, targetUrl, timeoutMs, signal)
+    const titleTag = /<title[^>]*>([^<]+)<\/title>/i.exec(res.text)?.[1] ?? ''
+    const redirectedBlocked = /unavailable|unsupported/i.test(res.finalUrl)
+    const htmlBlocked = /service is unavailable in your region|not available in your region|unsupported location/i.test(titleTag)
+    const region =
+      /disneyplus\.com\/([a-z]{2}-[a-z]{2}|[a-z]{2})\//i.exec(res.finalUrl)?.[1]?.slice(-2).toUpperCase()
+    const available = res.status >= 200 && res.status < 400 && !redirectedBlocked && !htmlBlocked
+    return {
+      available,
+      region,
+      detail: `HTTP ${res.status}${region ? ` ${region}` : ''}${available ? '' : ' blocked'}`,
+      checkedAt
+    }
+  } catch (error) {
+    if (isAbortError(error) && signal?.aborted) throw error
+    return {
+      available: false,
+      detail: errorMessage(error),
+      checkedAt
+    }
   }
 }
 
@@ -149,37 +460,10 @@ class TcpFallbackProbeEngine implements ProbeEngine {
 
   async testAlive(node: NodeEntity, timeoutMs: number, signal?: AbortSignal): Promise<AliveProbe> {
     throwIfAborted(signal)
-    const started = Date.now()
-    const alive = await new Promise<boolean>((resolve, reject) => {
-      const socket = net.createConnection({ host: node.server, port: node.port })
-      const cleanup = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', abort)
-      }
-      const abort = () => {
-        cleanup()
-        socket.destroy()
-        reject(abortError())
-      }
-      const timer = setTimeout(() => {
-        cleanup()
-        socket.destroy()
-        resolve(false)
-      }, timeoutMs)
-      signal?.addEventListener('abort', abort, { once: true })
-      socket.once('connect', () => {
-        cleanup()
-        socket.destroy()
-        resolve(true)
-      })
-      socket.once('error', () => {
-        cleanup()
-        resolve(false)
-      })
-    })
+    const res = await tcpReachable(node.server, node.port, timeoutMs, signal)
     return {
-      alive,
-      latencyMs: alive ? Date.now() - started : null,
+      alive: res.ok,
+      latencyMs: res.latencyMs,
       exitIp: null,
       detail: 'mihomo not configured; used TCP reachability fallback'
     }
@@ -187,10 +471,7 @@ class TcpFallbackProbeEngine implements ProbeEngine {
 
   async testSpeed(_node: NodeEntity, _testUrl: string, _timeoutMs: number, signal?: AbortSignal): Promise<SpeedProbe> {
     throwIfAborted(signal)
-    return {
-      bps: 0,
-      detail: 'mihomo not configured; speed test skipped'
-    }
+    return { bps: 0, detail: 'mihomo not configured; speed test skipped' }
   }
 
   async testUnlock(_node: NodeEntity, platform: UnlockPlatform, _timeoutMs: number, signal?: AbortSignal): Promise<UnlockResult> {
@@ -205,7 +486,6 @@ class TcpFallbackProbeEngine implements ProbeEngine {
 
 class MihomoProbeEngine implements ProbeEngine {
   supportsProxyTests = true
-
   private portCursor = 0
 
   constructor(
@@ -219,11 +499,16 @@ class MihomoProbeEngine implements ProbeEngine {
     return this.withRuntime(node, timeoutMs, signal, async (runtime) => {
       const started = Date.now()
       const delay = await runtime.delay(timeoutMs, signal)
-      const exitIp = await runtime.fetchExitIp(timeoutMs, signal)
+      if (delay < 0) {
+        return { alive: false, latencyMs: null, exitIp: null, detail: 'mihomo delay failed' }
+      }
+      const trace = await probeTraceViaPort(runtime.mixedPort, Math.min(timeoutMs, 5000), signal)
       return {
-        alive: delay >= 0,
+        alive: true,
         latencyMs: delay >= 0 ? delay : Date.now() - started,
-        exitIp,
+        exitIp: trace.exitIp,
+        countryHint: trace.countryHint,
+        security: trace.security,
         detail: 'mihomo'
       }
     })
@@ -238,10 +523,40 @@ class MihomoProbeEngine implements ProbeEngine {
     onActive?: (node: NodeEntity, active: boolean) => Promise<void> | void
   ): Promise<void> {
     if (!nodes.length) return
-    const desiredWorkers = nodes.length >= 3000 ? 6 : nodes.length >= 1000 ? 4 : nodes.length >= 300 ? 2 : 1
-    const batchWorkers = Math.max(1, Math.min(6, desiredWorkers, nodes.length, Math.max(1, concurrency)))
-    const chunkSize = Math.max(120, Math.min(700, Math.ceil(nodes.length / batchWorkers)))
-    const chunks = this.chunk(nodes, chunkSize)
+    const tcpNodes = nodes.filter((node) => !UDP_ONLY_PROTOCOLS.has(node.protocol))
+    const udpNodes = nodes.filter((node) => UDP_ONLY_PROTOCOLS.has(node.protocol))
+    const tcpPassed: NodeEntity[] = []
+
+    if (tcpNodes.length) {
+      const tcpConcurrency = Math.min(600, Math.max(200, concurrency * 2))
+      const tcpTimeout = Math.min(3500, timeoutMs)
+      await runLimited(tcpNodes, tcpConcurrency, async (node) => {
+        throwIfAborted(signal)
+        await onActive?.(node, true)
+        try {
+          const res = await tcpReachable(node.server, node.port, tcpTimeout, signal)
+          if (res.ok) {
+            tcpPassed.push(node)
+          } else {
+            await onResult(node, {
+              alive: false,
+              latencyMs: null,
+              exitIp: null,
+              detail: 'tcp unreachable'
+            })
+          }
+        } finally {
+          await onActive?.(node, false)
+        }
+      }, () => Boolean(signal?.aborted))
+    }
+
+    const candidates = [...tcpPassed, ...udpNodes]
+    if (!candidates.length) return
+
+    const batchWorkers = candidates.length >= 1200 ? 4 : candidates.length >= 300 ? 2 : 1
+    const chunkSize = Math.max(120, Math.min(450, Math.ceil(candidates.length / batchWorkers)))
+    const chunks = this.chunk(candidates, chunkSize)
     const perBatchConcurrency = Math.max(1, Math.ceil(Math.max(1, concurrency) / Math.min(batchWorkers, chunks.length)))
     await runLimited(chunks, Math.min(batchWorkers, chunks.length), async (chunk) => {
       await this.testAliveChunk(chunk, timeoutMs, perBatchConcurrency, signal, onResult, onActive)
@@ -257,16 +572,18 @@ class MihomoProbeEngine implements ProbeEngine {
     onActive?: (node: NodeEntity, active: boolean) => Promise<void> | void
   ): Promise<void> {
     if (!nodes.length) return
-    const ports = this.nextPorts()
-    const runtime = new MihomoBatchRuntime(this.config, nodes, ports.mixedPort, ports.controllerPort)
-    const startupTimeout = Math.max(15000, Math.min(45000, timeoutMs + nodes.length * 12))
+    const slotCount = Math.min(16, Math.max(2, Math.ceil(nodes.length / 15)))
+    const ports = this.reservePorts(slotCount)
+    const runtime = new MihomoBatchRuntime(this.config, nodes, ports.mixedPorts, ports.controllerPort)
+    const startupTimeout = Math.max(15000, Math.min(45000, timeoutMs + nodes.length * 10))
+    const delayTimeout = Math.min(timeoutMs, 12000)
+
     try {
       throwIfAborted(signal)
       try {
         await runtime.start(startupTimeout, signal)
       } catch (error) {
         if (isAbortError(error)) throw error
-        const startupError = errorMessage(error)
         if (nodes.length > 30) {
           const mid = Math.ceil(nodes.length / 2)
           await runLimited(
@@ -277,82 +594,82 @@ class MihomoProbeEngine implements ProbeEngine {
           )
           return
         }
-        const fallbackConcurrency = Math.max(1, Math.min(concurrency, nodes.length, 16))
-        await runLimited(nodes, fallbackConcurrency, async (node) => {
+        await runLimited(nodes, Math.max(1, Math.min(concurrency, nodes.length, 12)), async (node) => {
           throwIfAborted(signal)
           await onActive?.(node, true)
           try {
             const result = await this.testAlive(node, timeoutMs, signal)
-            await onResult(node, {
-              ...result,
-              detail: result.detail ? `${result.detail}; batch fallback: ${startupError}` : `batch fallback: ${startupError}`
-            })
+            await onResult(node, result)
           } catch (singleError) {
             if (isAbortError(singleError)) throw singleError
-            await onResult(node, {
-              alive: false,
-              latencyMs: null,
-              exitIp: null,
-              detail: `batch startup failed: ${startupError}; single probe failed: ${errorMessage(singleError)}`
-            })
+            await onResult(node, { alive: false, latencyMs: null, exitIp: null, detail: errorMessage(singleError) })
           } finally {
             await onActive?.(node, false)
           }
         }, () => Boolean(signal?.aborted))
         return
       }
-      await runLimited(nodes, concurrency, async (node) => {
+
+      const aliveNodes: Array<{ node: NodeEntity; delay: number }> = []
+      await runLimited(nodes, Math.min(concurrency, 120), async (node) => {
         throwIfAborted(signal)
-        const started = Date.now()
         await onActive?.(node, true)
         try {
-          const delay = await runtime.delay(node.id, timeoutMs, signal)
-          await onResult(node, {
-            alive: delay >= 0,
-            latencyMs: delay >= 0 ? delay : Date.now() - started,
-            exitIp: null,
-            detail: 'mihomo batch'
-          })
+          const delay = await runtime.delay(node.id, delayTimeout, signal)
+          if (delay >= 0) {
+            aliveNodes.push({ node, delay })
+          } else {
+            await onResult(node, { alive: false, latencyMs: null, exitIp: null, detail: 'mihomo delay timeout' })
+          }
         } catch (error) {
           if (isAbortError(error)) throw error
-          await onResult(node, {
-            alive: false,
-            latencyMs: null,
-            exitIp: null,
-            detail: error instanceof Error ? error.message : String(error)
-          })
+          await onResult(node, { alive: false, latencyMs: null, exitIp: null, detail: errorMessage(error) })
         } finally {
           await onActive?.(node, false)
         }
       }, () => Boolean(signal?.aborted))
+
+      // Resolve Exit IP + Country Hint + HTTPS security concurrently using warm listener slots
+      let cursor = 0
+      await Promise.all(
+        Array.from({ length: Math.min(slotCount, aliveNodes.length) }, async (_, slotIdx) => {
+          const port = runtime.slotPort(slotIdx)
+          while (cursor < aliveNodes.length && !signal?.aborted) {
+            const item = aliveNodes[cursor++]
+            await onActive?.(item.node, true)
+            try {
+              await runtime.selectSlot(slotIdx, item.node.id, timeoutMs, signal)
+              const trace = await probeTraceViaPort(port, Math.min(timeoutMs, 4500), signal)
+              await onResult(item.node, {
+                alive: true,
+                latencyMs: item.delay,
+                exitIp: trace.exitIp,
+                countryHint: trace.countryHint,
+                security: trace.security,
+                detail: 'mihomo batch'
+              })
+            } catch (error) {
+              if (isAbortError(error)) throw error
+              await onResult(item.node, {
+                alive: true,
+                latencyMs: item.delay,
+                exitIp: null,
+                detail: `mihomo batch (trace skip: ${errorMessage(error)})`
+              })
+            } finally {
+              await onActive?.(item.node, false)
+            }
+          }
+        })
+      )
     } finally {
       runtime.stop()
     }
   }
 
-  private chunk<T>(items: T[], size: number): T[][] {
-    const chunks: T[][] = []
-    for (let index = 0; index < items.length; index += size) {
-      chunks.push(items.slice(index, index + size))
-    }
-    return chunks
-  }
-
-  private distribute<T>(items: T[], workers: number): T[][] {
-    const chunks = Array.from({ length: workers }, () => [] as T[])
-    items.forEach((item, index) => chunks[index % workers].push(item))
-    return chunks.filter((chunk) => chunk.length)
-  }
-
   async testSpeed(node: NodeEntity, testUrl: string, timeoutMs: number, signal?: AbortSignal): Promise<SpeedProbe> {
     return this.withRuntime(node, timeoutMs, signal, async (runtime) => {
-      const started = Date.now()
-      const bytes = await runtime.downloadBytes(testUrl, timeoutMs, signal)
-      const seconds = Math.max(0.001, (Date.now() - started) / 1000)
-      return {
-        bps: Math.round(bytes / seconds),
-        detail: 'mihomo'
-      }
+      return probeSpeedViaPort(runtime.mixedPort, testUrl, timeoutMs, signal)
     })
   }
 
@@ -367,137 +684,164 @@ class MihomoProbeEngine implements ProbeEngine {
     shouldStop?: () => boolean
   ): Promise<void> {
     if (!nodes.length) return
-    const workerCount = Math.max(1, Math.min(24, Math.max(1, concurrency), nodes.length))
-    const chunks = this.distribute(nodes, workerCount)
-    await runLimited(chunks, chunks.length, async (chunk) => {
-      await this.testSpeedChunk(chunk, testUrl, timeoutMs, signal, onResult, onActive, shouldStop)
-    }, () => Boolean(signal?.aborted) || Boolean(shouldStop?.()))
-  }
-
-  private async testSpeedChunk(
-    nodes: NodeEntity[],
-    testUrl: string,
-    timeoutMs: number,
-    signal: AbortSignal | undefined,
-    onResult: (node: NodeEntity, result: SpeedProbe) => Promise<void> | void,
-    onActive?: (node: NodeEntity, active: boolean) => Promise<void> | void,
-    shouldStop?: () => boolean
-  ): Promise<void> {
-    if (!nodes.length) return
-    const ports = this.nextPorts()
-    const runtime = new MihomoBatchRuntime(this.config, nodes, ports.mixedPort, ports.controllerPort)
-    const startupTimeout = Math.max(15000, Math.min(45000, timeoutMs + nodes.length * 12))
-    try {
+    const slotCount = Math.max(1, Math.min(16, Math.max(1, concurrency), nodes.length))
+    const chunks = this.chunk(nodes, 300)
+    for (const chunk of chunks) {
+      if (shouldStop?.() || signal?.aborted) break
+      const activeSlots = Math.min(slotCount, chunk.length)
+      const ports = this.reservePorts(activeSlots)
+      const runtime = new MihomoBatchRuntime(this.config, chunk, ports.mixedPorts, ports.controllerPort)
+      const startupTimeout = Math.max(15000, Math.min(45000, timeoutMs + chunk.length * 10))
       try {
-        await runtime.start(startupTimeout, signal)
-      } catch (error) {
-        if (isAbortError(error)) throw error
-        await runLimited(nodes, Math.min(4, nodes.length), async (node) => {
-          if (shouldStop?.()) return
-          throwIfAborted(signal)
-          await onActive?.(node, true)
-          try {
-            const result = await this.testSpeed(node, testUrl, timeoutMs, signal)
-            await onResult(node, result)
-          } catch (singleError) {
-            if (isAbortError(singleError)) throw singleError
-          await onResult(node, {
-            bps: 0,
-            detail: `batch speed startup failed: ${errorMessage(error)}; single speed failed: ${errorMessage(singleError)}`,
-            security: securityFromError(singleError)
-          })
-          } finally {
-            await onActive?.(node, false)
-          }
-        }, () => Boolean(signal?.aborted) || Boolean(shouldStop?.()))
-        return
-      }
-      for (const node of nodes) {
-        if (shouldStop?.()) return
-        throwIfAborted(signal)
-        await onActive?.(node, true)
         try {
-          await runtime.select(node.id, timeoutMs, signal)
-          const started = Date.now()
-          const bytes = await runtime.downloadBytes(testUrl, timeoutMs, signal)
-          const seconds = Math.max(0.001, (Date.now() - started) / 1000)
-          await onResult(node, {
-            bps: Math.round(bytes / seconds),
-            detail: 'mihomo batch speed'
-          })
+          await runtime.start(startupTimeout, signal)
         } catch (error) {
           if (isAbortError(error)) throw error
-          await onResult(node, {
-            bps: 0,
-            detail: errorMessage(error),
-            security: securityFromError(error)
-          })
-        } finally {
-          await onActive?.(node, false)
+          await runLimited(chunk, Math.min(4, chunk.length), async (node) => {
+            if (shouldStop?.()) return
+            throwIfAborted(signal)
+            await onActive?.(node, true)
+            try {
+              const result = await this.testSpeed(node, testUrl, timeoutMs, signal)
+              await onResult(node, result)
+            } catch (singleError) {
+              if (isAbortError(singleError)) throw singleError
+              await onResult(node, { bps: 0, detail: errorMessage(singleError), security: securityFromError(singleError) })
+            } finally {
+              await onActive?.(node, false)
+            }
+          }, () => Boolean(signal?.aborted) || Boolean(shouldStop?.()))
+          continue
         }
+
+        let cursor = 0
+        await Promise.all(
+          Array.from({ length: activeSlots }, async (_, slotIdx) => {
+            const port = runtime.slotPort(slotIdx)
+            while (cursor < chunk.length && !shouldStop?.() && !signal?.aborted) {
+              const node = chunk[cursor++]
+              await onActive?.(node, true)
+              try {
+                await runtime.selectSlot(slotIdx, node.id, timeoutMs, signal)
+                const res = await probeSpeedViaPort(port, testUrl, timeoutMs, signal)
+                await onResult(node, res)
+              } catch (error) {
+                if (isAbortError(error)) throw error
+                await onResult(node, {
+                  bps: 0,
+                  detail: errorMessage(error),
+                  security: securityFromError(error)
+                })
+              } finally {
+                await onActive?.(node, false)
+              }
+            }
+          })
+        )
+      } finally {
+        runtime.stop()
       }
-    } finally {
-      runtime.stop()
     }
   }
 
   async testUnlock(node: NodeEntity, platform: UnlockPlatform, timeoutMs: number, signal?: AbortSignal): Promise<UnlockResult> {
+    const targetUrl = this.getSettings().unlockTest[platform]
     return this.withRuntime(node, timeoutMs, signal, async (runtime) => {
-      const checkedAt = nowIso()
-      const settings = this.getSettings()
-      const targetUrl = settings.unlockTest[platform]
-      try {
-        if (platform === 'openai') {
-          const res = await runtime.fetchText(targetUrl, timeoutMs, signal)
-          const region = /loc=([A-Z]{2})/.exec(res.text)?.[1]
-          const hardFailure = /unsupported|not available in your country|unable to load site|ERR_CONNECTION_CLOSED|this site can'?t be reached|鏃犳硶璁块棶姝ら〉闈?/i.test(res.text)
-          const cloudflareChallenge = /cloudflare|cf-chl|challenge-platform|turnstile|checking your browser/i.test(res.text)
-          const looksLikeChatGptPage = /chatgpt|openai|auth0|__next|challenge-platform|cf-wrapper/i.test(res.text)
-          const available =
-            !hardFailure &&
-            ((res.status >= 200 && res.status < 400 && (looksLikeChatGptPage || cloudflareChallenge)) ||
-             (res.status === 403 && cloudflareChallenge))
-          return {
-            available,
-            region,
-            detail: `HTTP ${res.status} ${targetUrl}${region ? ` ${region}` : ''}${hardFailure ? ' hard-failure' : cloudflareChallenge ? ' cf-challenge' : looksLikeChatGptPage ? ' ok-page' : ' unexpected-page'}`, 
-            checkedAt
-          }
-        }
-        if (platform === 'youtube') {
-          const res = await runtime.fetchText(targetUrl, timeoutMs, signal)
-          const blocked = /not available in your country|premium is not available/i.test(res.text)
-          return {
-            available: res.status >= 200 && res.status < 500 && !blocked,
-            detail: `HTTP ${res.status} ${targetUrl}${blocked ? ' blocked/unavailable' : ''}`,
-            checkedAt
-          }
-        }
-        if (platform === 'netflix') {
-          const res = await runtime.fetchText(targetUrl, timeoutMs, signal)
-          const blocked = /not available|unavailable|blocked|proxy|vpn|unblocker|pardon the interruption/i.test(res.text)
-          const limited = res.status === 404 || /watch free|netflix originals/i.test(res.text)
-          return {
-            available: res.status >= 200 && res.status < 500 && !blocked && !limited,
-            detail: `HTTP ${res.status} ${targetUrl}${blocked ? ' blocked/unavailable' : limited ? ' limited/catalog-only' : ''}`,
-            checkedAt
-          }
-        }
-        const res = await runtime.fetchText(targetUrl, timeoutMs, signal)
-        const blocked = /not available|unavailable|not available in your region|unsupported location|service unavailable/i.test(res.text)
-        return {
-          available: res.status >= 200 && res.status < 500 && !blocked,
-          detail: `HTTP ${res.status} ${targetUrl}${blocked ? ' blocked/unavailable' : ''}`,
-          checkedAt
-        }
-      } catch (error) {
-        return {
-          available: false,
-          detail: error instanceof Error ? error.message : String(error),
-          checkedAt
-        }
-      }
+      return probeUnlockViaPort(runtime.mixedPort, platform, targetUrl, timeoutMs, signal)
     })
+  }
+
+  async testUnlockMany(
+    nodes: NodeEntity[],
+    platforms: UnlockPlatform[],
+    timeoutMs: number,
+    concurrency: number,
+    signal: AbortSignal | undefined,
+    onResult: (node: NodeEntity, platform: UnlockPlatform, result: UnlockResult) => Promise<void> | void,
+    onActive?: (node: NodeEntity, platform: UnlockPlatform, active: boolean) => Promise<void> | void
+  ): Promise<void> {
+    if (!nodes.length || !platforms.length) return
+    const slotCount = Math.max(1, Math.min(24, Math.max(1, concurrency), nodes.length))
+    const chunks = this.chunk(nodes, 300)
+    const unlockUrls = this.getSettings().unlockTest
+
+    for (const chunk of chunks) {
+      if (signal?.aborted) break
+      const activeSlots = Math.min(slotCount, chunk.length)
+      const ports = this.reservePorts(activeSlots)
+      const runtime = new MihomoBatchRuntime(this.config, chunk, ports.mixedPorts, ports.controllerPort)
+      const startupTimeout = Math.max(15000, Math.min(45000, timeoutMs + chunk.length * 10))
+      try {
+        try {
+          await runtime.start(startupTimeout, signal)
+        } catch (error) {
+          if (isAbortError(error)) throw error
+          await runLimited(chunk, Math.min(8, chunk.length), async (node) => {
+            throwIfAborted(signal)
+            for (const platform of platforms) {
+              await onActive?.(node, platform, true)
+              try {
+                const result = await this.testUnlock(node, platform, timeoutMs, signal)
+                await onResult(node, platform, result)
+              } finally {
+                await onActive?.(node, platform, false)
+              }
+            }
+          }, () => Boolean(signal?.aborted))
+          continue
+        }
+
+        let cursor = 0
+        await Promise.all(
+          Array.from({ length: activeSlots }, async (_, slotIdx) => {
+            const port = runtime.slotPort(slotIdx)
+            while (cursor < chunk.length && !signal?.aborted) {
+              const node = chunk[cursor++]
+              try {
+                await runtime.selectSlot(slotIdx, node.id, timeoutMs, signal)
+                await Promise.all(
+                  platforms.map(async (platform) => {
+                    await onActive?.(node, platform, true)
+                    try {
+                      const res = await probeUnlockViaPort(port, platform, unlockUrls[platform], timeoutMs, signal)
+                      await onResult(node, platform, res)
+                    } catch (error) {
+                      if (isAbortError(error)) throw error
+                      await onResult(node, platform, {
+                        available: false,
+                        detail: errorMessage(error),
+                        checkedAt: nowIso()
+                      })
+                    } finally {
+                      await onActive?.(node, platform, false)
+                    }
+                  })
+                )
+              } catch (selectError) {
+                if (isAbortError(selectError)) throw selectError
+                for (const platform of platforms) {
+                  await onResult(node, platform, {
+                    available: false,
+                    detail: errorMessage(selectError),
+                    checkedAt: nowIso()
+                  })
+                }
+              }
+            }
+          })
+        )
+      } finally {
+        runtime.stop()
+      }
+    }
+  }
+
+  private chunk<T>(items: T[], size: number): T[][] {
+    const chunks: T[][] = []
+    for (let index = 0; index < items.length; index += size) {
+      chunks.push(items.slice(index, index + size))
+    }
+    return chunks
   }
 
   private async withRuntime<T>(
@@ -506,8 +850,8 @@ class MihomoProbeEngine implements ProbeEngine {
     signal: AbortSignal | undefined,
     fn: (runtime: MihomoRuntime) => Promise<T>
   ): Promise<T> {
-    const ports = this.nextPorts()
-    const runtime = new MihomoRuntime(this.config, node, ports.mixedPort, ports.controllerPort)
+    const ports = this.reservePorts(1)
+    const runtime = new MihomoRuntime(this.config, node, ports.mixedPorts[0], ports.controllerPort)
     try {
       throwIfAborted(signal)
       await runtime.start(timeoutMs, signal)
@@ -518,13 +862,16 @@ class MihomoProbeEngine implements ProbeEngine {
     }
   }
 
-  private nextPorts(): { mixedPort: number; controllerPort: number } {
-    const offset = this.portCursor
-    this.portCursor = (this.portCursor + 1) % 2000
-    return {
-      mixedPort: this.config.mihomoBasePort + offset * 2,
-      controllerPort: this.config.mihomoBaseControllerPort + offset * 2
+  private reservePorts(mixedCount: number): { mixedPorts: number[]; controllerPort: number } {
+    const span = Math.max(1, mixedCount)
+    if (this.portCursor + span > 4000) {
+      this.portCursor = 0
     }
+    const baseOffset = this.portCursor
+    this.portCursor += span + 1
+    const mixedPorts = Array.from({ length: span }, (_, idx) => this.config.mihomoBasePort + baseOffset + idx)
+    const controllerPort = this.config.mihomoBaseControllerPort + baseOffset
+    return { mixedPorts, controllerPort }
   }
 }
 
@@ -540,7 +887,7 @@ class MihomoRuntime {
   constructor(
     private readonly config: AppConfig,
     private readonly node: NodeEntity,
-    private readonly mixedPort: number,
+    readonly mixedPort: number,
     private readonly controllerPort: number
   ) {
     this.name = `ProxyNest-${node.id}`
@@ -573,13 +920,13 @@ class MihomoRuntime {
     }
     fs.writeFileSync(this.configPath, YAML.stringify(config), 'utf8')
     this.proc = spawn(this.config.mihomoBin, ['-f', this.configPath, '-d', this.workDir], {
-      env: this.directEnv(),
+      env: directEnv(),
       windowsHide: true
     })
     this.proc.stdout.on('data', (chunk) => this.captureOutput(chunk))
     this.proc.stderr.on('data', (chunk) => this.captureOutput(chunk))
-    this.proc.once('exit', (code, signal) => {
-      this.procExit = { code, signal }
+    this.proc.once('exit', (code, sig) => {
+      this.procExit = { code, signal: sig }
     })
     this.proc.once('error', (error) => {
       this.procError = error
@@ -607,79 +954,6 @@ class MihomoRuntime {
     return typeof json.delay === 'number' ? json.delay : -1
   }
 
-  async fetchExitIp(timeoutMs: number, signal?: AbortSignal): Promise<string | null> {
-    const endpoints: Array<{
-      url: string
-      parse: (text: string) => string | null
-    }> = [
-      {
-        url: 'https://api.ipify.org?format=json',
-        parse: (text) => {
-          try {
-            return (JSON.parse(text) as { ip?: string }).ip || null
-          } catch {
-            return null
-          }
-        }
-      },
-      {
-        url: 'https://www.cloudflare.com/cdn-cgi/trace',
-        parse: (text) => /^ip=(.+)$/m.exec(text)?.[1]?.trim() || null
-      },
-      {
-        url: 'https://api64.ipify.org',
-        parse: (text) => text.trim() || null
-      }
-    ]
-    for (const endpoint of endpoints) {
-      throwIfAborted(signal)
-      try {
-        const res = await this.fetchText(endpoint.url, timeoutMs, signal)
-        const ip = endpoint.parse(res.text)
-        if (ip) return ip
-      } catch {
-        // Try the next endpoint.
-      }
-    }
-    return null
-  }
-
-  async downloadBytes(url: string, timeoutMs: number, signal?: AbortSignal): Promise<number> {
-    throwIfAborted(signal)
-    const agent = new ProxyAgent(`http://127.0.0.1:${this.mixedPort}`)
-    try {
-      const res = await undiciFetch(url, {
-        dispatcher: agent,
-        headers: this.browserHeaders(),
-        signal: withTimeoutSignal(timeoutMs, signal)
-      })
-      if (!res.ok) throw new Error(`speed test HTTP ${res.status}`)
-      return await readSampleBytes(res, 2 * 1024 * 1024)
-    } finally {
-      await agent.close().catch(() => undefined)
-    }
-  }
-
-  async fetchText(url: string, timeoutMs: number, signal?: AbortSignal): Promise<{ status: number; text: string }> {
-    throwIfAborted(signal)
-    const agent = new ProxyAgent(`http://127.0.0.1:${this.mixedPort}`)
-    try {
-      const res = await undiciFetch(url, {
-        dispatcher: agent,
-        headers: this.browserHeaders(),
-        signal: withTimeoutSignal(timeoutMs, signal)
-      })
-      const text = await res.text()
-      return { status: res.status, text }
-    } finally {
-      await agent.close().catch(() => undefined)
-    }
-  }
-
-  async checkHttpsSecurity(timeoutMs: number, signal?: AbortSignal): Promise<SecurityCheck> {
-    return checkHttpsSecurityViaProxy(this.mixedPort, timeoutMs, signal)
-  }
-
   private async waitReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     const deadline = Date.now() + timeoutMs
     let lastError: unknown
@@ -695,7 +969,7 @@ class MihomoRuntime {
       } catch (error) {
         lastError = error
       }
-      await this.sleep(150, signal)
+      await sleepWithSignal(120, signal)
     }
     this.throwProcessFailure('mihomo did not become ready', lastError)
     throw new Error(`mihomo did not become ready: ${lastError instanceof Error ? lastError.message : 'timeout'}`)
@@ -725,56 +999,12 @@ class MihomoRuntime {
     return parts.length ? `; ${parts.join('; ')}` : ''
   }
 
-  private async sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    throwIfAborted(signal)
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanup()
-        resolve()
-      }, ms)
-      const abort = () => {
-        cleanup()
-        reject(abortError())
-      }
-      const cleanup = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', abort)
-      }
-      signal?.addEventListener('abort', abort, { once: true })
-    })
-  }
-
   private controllerUrl(): string {
     return `http://127.0.0.1:${this.controllerPort}`
   }
 
-  private browserHeaders(): Record<string, string> {
-    return {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9'
-    }
-  }
-
   private headers(): Record<string, string> {
-    return {
-      Authorization: `Bearer ${this.config.mihomoApiSecret}`
-    }
-  }
-
-  private directEnv(): NodeJS.ProcessEnv {
-    const env = { ...process.env }
-    for (const key of [
-      'HTTP_PROXY',
-      'HTTPS_PROXY',
-      'ALL_PROXY',
-      'http_proxy',
-      'https_proxy',
-      'all_proxy'
-    ]) {
-      delete env[key]
-    }
-    return env
+    return { Authorization: `Bearer ${this.config.mihomoApiSecret}` }
   }
 }
 
@@ -790,11 +1020,15 @@ class MihomoBatchRuntime {
   constructor(
     private readonly config: AppConfig,
     private readonly nodes: NodeEntity[],
-    private readonly mixedPort: number,
+    private readonly mixedPorts: number[],
     private readonly controllerPort: number
   ) {
     this.workDir = path.join(config.mihomoDir, newId('probe_batch'))
     this.configPath = path.join(this.workDir, 'config.yaml')
+  }
+
+  slotPort(slotIdx: number): number {
+    return this.mixedPorts[slotIdx] ?? this.mixedPorts[0]
   }
 
   async start(timeoutMs: number, signal?: AbortSignal): Promise<void> {
@@ -810,32 +1044,40 @@ class MihomoBatchRuntime {
     })
     if (!proxies.length) throw new Error('no nodes can be converted to mihomo proxies')
     const proxyNames = proxies.map((proxy) => String(proxy.name))
+
+    const listeners = this.mixedPorts.map((port, idx) => ({
+      name: `slot-${idx}`,
+      type: 'mixed',
+      listen: '127.0.0.1',
+      port,
+      proxy: `Slot-${idx}`
+    }))
+    const proxyGroups = this.mixedPorts.map((_, idx) => ({
+      name: `Slot-${idx}`,
+      type: 'select',
+      proxies: proxyNames
+    }))
+
     const config = {
-      'mixed-port': this.mixedPort,
       'allow-lan': false,
       mode: 'rule',
       'log-level': 'silent',
       'external-controller': `127.0.0.1:${this.controllerPort}`,
       secret: this.config.mihomoApiSecret,
+      listeners,
       proxies,
-      'proxy-groups': [
-        {
-          name: 'ProxyNest',
-          type: 'select',
-          proxies: proxyNames
-        }
-      ],
-      rules: ['MATCH,ProxyNest']
+      'proxy-groups': proxyGroups,
+      rules: ['MATCH,Slot-0']
     }
     fs.writeFileSync(this.configPath, YAML.stringify(config), 'utf8')
     this.proc = spawn(this.config.mihomoBin, ['-f', this.configPath, '-d', this.workDir], {
-      env: this.directEnv(),
+      env: directEnv(),
       windowsHide: true
     })
     this.proc.stdout.on('data', (chunk) => this.captureOutput(chunk))
     this.proc.stderr.on('data', (chunk) => this.captureOutput(chunk))
-    this.proc.once('exit', (code, signal) => {
-      this.procExit = { code, signal }
+    this.proc.once('exit', (code, sig) => {
+      this.procExit = { code, signal: sig }
     })
     this.proc.once('error', (error) => {
       this.procError = error
@@ -865,11 +1107,11 @@ class MihomoBatchRuntime {
     return typeof json.delay === 'number' ? json.delay : -1
   }
 
-  async select(nodeId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  async selectSlot(slotIdx: number, nodeId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
     throwIfAborted(signal)
     const name = this.names.get(nodeId)
     if (!name) throw new Error(`node ${nodeId} is not loaded in mihomo batch`)
-    const res = await undiciFetch(`${this.controllerUrl()}/proxies/ProxyNest`, {
+    const res = await undiciFetch(`${this.controllerUrl()}/proxies/Slot-${slotIdx}`, {
       method: 'PUT',
       headers: {
         ...this.headers(),
@@ -879,25 +1121,6 @@ class MihomoBatchRuntime {
       signal: withTimeoutSignal(Math.min(timeoutMs, 3000), signal)
     })
     if (!res.ok) throw new Error(`select proxy HTTP ${res.status}`)
-  }
-
-  async downloadBytes(url: string, timeoutMs: number, signal?: AbortSignal): Promise<number> {
-    throwIfAborted(signal)
-    const agent = new ProxyAgent(`http://127.0.0.1:${this.mixedPort}`)
-    try {
-      const res = await undiciFetch(url, {
-        dispatcher: agent,
-        signal: withTimeoutSignal(timeoutMs, signal)
-      })
-      if (!res.ok) throw new Error(`speed test HTTP ${res.status}`)
-      return await readSampleBytes(res, 2 * 1024 * 1024)
-    } finally {
-      await agent.close().catch(() => undefined)
-    }
-  }
-
-  async checkHttpsSecurity(timeoutMs: number, signal?: AbortSignal): Promise<SecurityCheck> {
-    return checkHttpsSecurityViaProxy(this.mixedPort, timeoutMs, signal)
   }
 
   private async waitReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
@@ -915,7 +1138,7 @@ class MihomoBatchRuntime {
       } catch (error) {
         lastError = error
       }
-      await this.sleep(150, signal)
+      await sleepWithSignal(120, signal)
     }
     this.throwProcessFailure('mihomo batch did not become ready', lastError)
     throw new Error(`mihomo batch did not become ready: ${lastError instanceof Error ? lastError.message : 'timeout'}`)
@@ -945,47 +1168,38 @@ class MihomoBatchRuntime {
     return parts.length ? `; ${parts.join('; ')}` : ''
   }
 
-  private async sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    throwIfAborted(signal)
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanup()
-        resolve()
-      }, ms)
-      const abort = () => {
-        cleanup()
-        reject(abortError())
-      }
-      const cleanup = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', abort)
-      }
-      signal?.addEventListener('abort', abort, { once: true })
-    })
-  }
-
   private controllerUrl(): string {
     return `http://127.0.0.1:${this.controllerPort}`
   }
 
   private headers(): Record<string, string> {
-    return {
-      Authorization: `Bearer ${this.config.mihomoApiSecret}`
-    }
+    return { Authorization: `Bearer ${this.config.mihomoApiSecret}` }
   }
+}
 
-  private directEnv(): NodeJS.ProcessEnv {
-    const env = { ...process.env }
-    for (const key of [
-      'HTTP_PROXY',
-      'HTTPS_PROXY',
-      'ALL_PROXY',
-      'http_proxy',
-      'https_proxy',
-      'all_proxy'
-    ]) {
-      delete env[key]
-    }
-    return env
+const directEnv = (): NodeJS.ProcessEnv => {
+  const env = { ...process.env }
+  for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+    delete env[key]
   }
+  return env
+}
+
+const sleepWithSignal = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  throwIfAborted(signal)
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup()
+      resolve()
+    }, ms)
+    const abort = () => {
+      cleanup()
+      reject(abortError())
+    }
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+  })
 }

@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs'
 import fs from 'node:fs'
 import type { AppConfig } from './config'
 import type { AppDb } from './db'
+import { toShareUri } from './codec'
 import type {
   AppSettings,
   ArtifactEntity,
@@ -105,7 +106,6 @@ export class Store {
     this.ensureSettings()
     this.deleteExpiredSessions()
     this.pruneDeadCurrentNodes()
-    this.pruneDeadReusableNodes()
     this.pruneRunsByAge(this.getSettings().schedule.runHistoryRetentionDays)
   }
 
@@ -232,6 +232,14 @@ export class Store {
       settings.reusablePool.absoluteMinSpeedMBps = 1
       changed = true
     }
+    if (!('maxPoolSize' in (settings.reusablePool as unknown as Record<string, unknown>))) {
+      settings.reusablePool.maxPoolSize = 1200
+      changed = true
+    }
+    if (!settings.export || typeof settings.export !== 'object') {
+      settings.export = this.defaultSettings().export
+      changed = true
+    }
     if (changed) this.saveSettings(settings)
   }
 
@@ -307,7 +315,11 @@ export class Store {
         maxLatencyMs: 800,
         removeAfterAliveFailures: 3,
         removeAfterSpeedFailures: 3,
-        removeAfterLatencyFailures: 3
+        removeAfterLatencyFailures: 3,
+        maxPoolSize: 1200
+      },
+      export: {
+        smartClashTemplate: true
       },
       telegram: {
         enabled: this.config.telegramEnabled,
@@ -401,6 +413,7 @@ export class Store {
     settings.unlockTest = { ...defaults.unlockTest, ...settings.unlockTest }
     settings.geoip = { ...defaults.geoip, ...settings.geoip }
     settings.reusablePool = { ...defaults.reusablePool, ...settings.reusablePool }
+    settings.export = { ...defaults.export, ...(settings.export ?? {}) }
     return settings
   }
 
@@ -470,6 +483,14 @@ export class Store {
         unlockMs: this.clampInt(next.probeTimeouts.unlockMs, 1000, 300000, current.probeTimeouts.unlockMs)
       }
     }
+    if (patch.reusablePool && typeof patch.reusablePool === 'object') {
+      next.reusablePool.maxPoolSize = this.clampInt(
+        next.reusablePool.maxPoolSize,
+        100,
+        5000,
+        current.reusablePool.maxPoolSize
+      )
+    }
     this.saveSettings(next)
     return next
   }
@@ -524,9 +545,35 @@ export class Store {
   }
 
   listSources(): SourceEntity[] {
+    const aliveCounts = new Map<string, number>()
+    const speedCounts = new Map<string, number>()
+    for (const row of this.db.all<Row>('SELECT source_ids_json, speed_qualified FROM nodes WHERE alive = 1')) {
+      const sourceIds = safeJsonParse<string[]>(String(row.source_ids_json ?? '[]'), [])
+      const isFast = fromIntBool(row.speed_qualified)
+      for (const sid of sourceIds) {
+        aliveCounts.set(sid, (aliveCounts.get(sid) ?? 0) + 1)
+        if (isFast) speedCounts.set(sid, (speedCounts.get(sid) ?? 0) + 1)
+      }
+    }
+    const reusableCounts = new Map<string, number>()
+    for (const row of this.db.all<PoolRow>('SELECT node_json FROM node_pool WHERE keep_for_reprobe = 1')) {
+      const node = safeJsonParse<Partial<NodeEntity>>(String(row.node_json ?? '{}'), {})
+      if (!node.alive) continue
+      for (const sid of node.sourceIds ?? []) {
+        reusableCounts.set(sid, (reusableCounts.get(sid) ?? 0) + 1)
+      }
+    }
     return this.db
       .all<Row>('SELECT * FROM subscription_sources ORDER BY created_at DESC')
-      .map((row) => this.mapSource(row))
+      .map((row) => {
+        const source = this.mapSource(row)
+        return {
+          ...source,
+          aliveCount: aliveCounts.get(source.id) ?? 0,
+          speedCount: speedCounts.get(source.id) ?? 0,
+          reusableCount: reusableCounts.get(source.id) ?? 0
+        }
+      })
   }
 
   getSource(id: string): SourceEntity | null {
@@ -640,19 +687,22 @@ export class Store {
 
   updateSource(
     id: string,
-    patch: { name?: string; enabled?: boolean; autoDeleteFailedFetches?: number | null }
+    patch: { name?: string; url?: string; enabled?: boolean; autoDeleteFailedFetches?: number | null }
   ): SourceEntity | null {
     const source = this.getSource(id)
     if (!source) return null
+    const nextUrl = patch.url ? patch.url.trim() : source.url
     this.db.run(
       `UPDATE subscription_sources
        SET name = ?,
+           url = ?,
            enabled = ?,
            auto_delete_failed_fetches = ?,
            updated_at = ?
        WHERE id = ?`,
       [
-        patch.name ?? source.name,
+        patch.name !== undefined ? (patch.name.trim() || null) : source.name,
+        nextUrl,
         toIntBool(patch.enabled ?? source.enabled),
         patch.autoDeleteFailedFetches === undefined
           ? source.autoDeleteFailedFetches
@@ -662,6 +712,14 @@ export class Store {
       ]
     )
     return this.getSource(id)
+  }
+
+  deleteSourcesBatch(ids: string[]): number {
+    let deleted = 0
+    for (const id of ids) {
+      if (this.deleteSource(id)) deleted += 1
+    }
+    return deleted
   }
 
   deleteSource(id: string): boolean {
@@ -839,7 +897,7 @@ export class Store {
 
   listReusableNodes(filters: PoolFilters): PageResult<ReusableNodeEntity> {
     const rows = this.db.all<PoolRow>('SELECT * FROM node_pool')
-    let items = rows.map((row) => this.mapReusableNode(row)).filter((item) => item.alive)
+    let items = rows.map((row) => this.mapReusableNode(row))
     if (filters.keepForReprobe != null) {
       items = items.filter((item) => item.keepForReprobe === filters.keepForReprobe)
     }
@@ -876,15 +934,15 @@ export class Store {
     return row ? this.mapReusableNode(row) : null
   }
 
-  deleteNode(id: string): boolean {
+  deleteCurrentNodeOnly(id: string): boolean {
     const node = this.getNode(id)
     if (!node) return false
     this.db.run('DELETE FROM nodes WHERE id = ?', [id])
-    const reusable = this.getReusableNodeByFingerprint(node.fingerprint)
-    if (reusable) {
-      this.deleteReusableNode(reusable.poolId)
-    }
     return true
+  }
+
+  deleteNode(id: string): boolean {
+    return this.deleteCurrentNodeOnly(id)
   }
 
   deleteDeadNode(id: string): boolean {
@@ -948,6 +1006,26 @@ export class Store {
     return updated
   }
 
+  recordPoolAliveFailure(poolId: string): ReusableNodeEntity | null {
+    const row = this.db.get<PoolRow>('SELECT * FROM node_pool WHERE id = ?', [poolId])
+    if (!row) return null
+    const current = this.mapReusableNode(row)
+    const currentNode = this.extractReusableNode(current)
+    // Preserve historical speed/latency/unlock metadata while marking current liveness false
+    const nextNode: NodeEntity = {
+      ...currentNode,
+      alive: false,
+      lastTestedAt: nowIso(),
+      updatedAt: nowIso()
+    }
+    const decision = this.buildReuseDecision(nextNode, undefined, current)
+    if (decision.removeFromPool) {
+      this.deleteReusableNode(poolId)
+      return null
+    }
+    return this.upsertReusableNode(nextNode, decision)
+  }
+
   updateReusableNodeProbe(
     id: string,
     patch: Partial<{
@@ -965,10 +1043,6 @@ export class Store {
     const current = this.mapReusableNode(row)
     const currentNode = this.extractReusableNode(current)
     const nextNode = patch.node ? this.mergeNode(currentNode, patch.node) : currentNode
-    if (nextNode.alive === false) {
-      this.deleteReusableNode(id)
-      return null
-    }
     const override = {
       keepForReprobe: patch.keepForReprobe,
       qualityScore: patch.qualityScore,
@@ -1000,6 +1074,10 @@ export class Store {
           nextRecheckAt: current.nextRecheckAt
         }
       : this.buildReuseDecision(nextNode, override, current)
+    if (decision.removeFromPool) {
+      this.deleteReusableNode(id)
+      return null
+    }
     this.upsertReusableNode(nextNode, decision)
     return this.getReusableNode(id)
   }
@@ -1069,8 +1147,7 @@ export class Store {
   upsertReusableNode(node: NodeEntity, override?: Partial<ReuseDecision>): ReusableNodeEntity | null {
     const plainNode = this.plainNode(node)
     let existing = this.getReusableNodeByFingerprint(plainNode.fingerprint)
-    if (!plainNode.alive) {
-      if (existing) this.deleteReusableNode(existing.poolId)
+    if (!plainNode.alive && !existing) {
       return null
     }
     if (!existing) {
@@ -1134,7 +1211,7 @@ export class Store {
   private considerReusableNode(node: NodeEntity, patch: Partial<NodeEntity> = {}): void {
     const existing = this.getReusableNodeByFingerprint(node.fingerprint)
     if (!node.alive) {
-      if (existing) this.deleteReusableNode(existing.poolId)
+      if (existing) this.recordPoolAliveFailure(existing.poolId)
       return
     }
     const override = existing
@@ -1177,50 +1254,86 @@ export class Store {
   ): ReuseDecision {
     const settings = this.getSettings().reusablePool
     const unlockCount = Object.values(node.unlock).filter((item) => item?.available).length
+    const unlockBonus =
+      (node.unlock.openai?.available ? 240 : 0) +
+      (node.unlock.netflix?.available ? 260 : 0) +
+      (node.unlock.disney?.available ? 200 : 0) +
+      (node.unlock.youtube?.available ? 140 : 0)
     const speedMBps = node.speedMBps ?? 0
     const latency = node.latencyMs ?? 9999
     const alive = node.alive
-    const suspicious = securityRiskOf(node) === 'suspicious'
-    const speedMeasured = node.speedBps != null
+    const risk = securityRiskOf(node)
+    const suspicious = risk === 'suspicious'
+    const speedMeasured = node.speedBps != null && node.speedBps > 0
     const speedFloorOk = !speedMeasured || speedMBps >= settings.absoluteMinSpeedMBps
     const speedOk = !suspicious && speedFloorOk && (node.speedQualified || speedMBps >= settings.minSpeedMBps)
     const latencyOk = node.latencyMs == null || node.latencyMs <= settings.maxLatencyMs
-    const aliveFailStreak = override?.aliveFailStreak ?? (alive ? 0 : (existing?.aliveFailStreak ?? existing?.failStreak ?? 0) + 1)
-    const speedFailStreak = override?.speedFailStreak ?? (speedOk ? 0 : (existing?.speedFailStreak ?? 0) + 1)
-    const latencyFailStreak = override?.latencyFailStreak ?? (latencyOk ? 0 : (existing?.latencyFailStreak ?? 0) + 1)
-    const baseScore = Math.round(
-      (alive ? 500 : 0) +
-        speedMBps * 150 +
-        unlockCount * 220 -
-        latency / 4 +
-        (existing?.successStreak ?? 0) * 30 -
-        Math.max(aliveFailStreak, speedFailStreak, latencyFailStreak) * 50 -
-        (suspicious ? 1200 : 0)
+
+    const aliveFailStreak = override?.aliveFailStreak ?? (alive ? 0 : (existing?.aliveFailStreak ?? 0) + 1)
+    const speedFailStreak = override?.speedFailStreak ?? (
+      !alive
+        ? (existing?.speedFailStreak ?? 0)
+        : speedOk
+          ? 0
+          : speedMeasured && !speedFloorOk
+            ? (existing?.speedFailStreak ?? 0) + 1
+            : (existing?.speedFailStreak ?? 0)
     )
-    const shouldKeepByQuality =
-      alive && !suspicious && speedFloorOk && (speedMBps >= settings.minSpeedMBps || latency <= settings.maxLatencyMs || unlockCount > 0 || baseScore >= 700)
+    const latencyFailStreak = override?.latencyFailStreak ?? (
+      !alive ? (existing?.latencyFailStreak ?? 0) : latencyOk ? 0 : (existing?.latencyFailStreak ?? 0) + 1
+    )
+
+    const priorSuccess = existing?.successStreak ?? 0
+    const successStreak = override?.successStreak ?? (alive ? priorSuccess + 1 : 0)
+
+    const speedScore = Math.round(Math.min(1200, Math.log1p(speedMBps) * 320))
+    const latencyScore = node.latencyMs != null ? Math.max(0, Math.round(350 - latency * 0.35)) : 0
+    const stabilityScore = Math.min(300, successStreak * 35) - aliveFailStreak * 180
+    const securityScore = risk === 'safe' ? 60 : suspicious ? -2000 : 0
+    const baseScore = Math.round(
+      (alive ? 400 : 0) +
+        speedScore +
+        unlockBonus +
+        latencyScore +
+        stabilityScore +
+        securityScore
+    )
+
+    // Multi-channel admission: fast OR valuable streaming unlock OR low-latency reliable
+    const isUnlockGem = unlockCount >= 1 && (speedFloorOk || !speedMeasured) && (node.latencyMs == null || latency <= settings.maxLatencyMs * 1.5)
+    const isLowLatencyReliable = node.latencyMs != null && latency <= Math.min(300, settings.maxLatencyMs) && speedFloorOk && baseScore >= 750
+    const shouldKeepByQuality = alive && !suspicious && (speedOk || isUnlockGem || isLowLatencyReliable)
+
     const failStreak = override?.failStreak ?? (shouldKeepByQuality ? 0 : (existing?.failStreak ?? 0) + 1)
-    const removeLimit = this.qualityFailureLimit(settings)
-    const removeByQuality = removeLimit > 0 && failStreak >= removeLimit
-    const removeFromPool = Boolean(existing && removeByQuality)
+
+    // Grant extra grace retries for high-value unlocked, high-speed, or long-proven nodes
+    const graceBonus = (unlockCount >= 2 || speedMBps >= 10 || priorSuccess >= 5) ? 2 : unlockCount >= 1 ? 1 : 0
+    const aliveLimit = settings.removeAfterAliveFailures > 0 ? settings.removeAfterAliveFailures + graceBonus : 0
+    const speedLimit = settings.removeAfterSpeedFailures > 0 ? settings.removeAfterSpeedFailures + (unlockCount > 0 ? 2 : 0) : 0
+    const latencyLimit = settings.removeAfterLatencyFailures > 0 ? settings.removeAfterLatencyFailures + (unlockCount > 0 ? 2 : 0) : 0
+
+    const removeByAlive = aliveLimit > 0 && aliveFailStreak >= aliveLimit
+    const removeBySpeed = speedLimit > 0 && alive && speedMeasured && !speedFloorOk && unlockCount === 0 && speedFailStreak >= speedLimit
+    const removeByLatency = latencyLimit > 0 && alive && node.latencyMs != null && latency > settings.maxLatencyMs && unlockCount === 0 && speedMBps < settings.minSpeedMBps && latencyFailStreak >= latencyLimit
+    const removeFromPool = Boolean(existing && (suspicious || removeByAlive || removeBySpeed || removeByLatency))
+
     const shouldKeepByHistory = Boolean(existing?.keepForReprobe && !removeFromPool)
     const keepForReprobe = removeFromPool
       ? false
       : override?.keepForReprobe ?? (shouldKeepByQuality || shouldKeepByHistory)
-    const successStreak = override?.successStreak ?? (alive ? (existing?.successStreak ?? 0) + 1 : 0)
     const qualityScore = override?.qualityScore ?? baseScore
     const nextRecheckAt =
       override?.nextRecheckAt ??
-      this.recheckAfterFromScore(qualityScore, alive, speedMBps, latency, unlockCount, keepForReprobe)
+      this.recheckAfterFromScore(qualityScore, alive, aliveFailStreak, speedMBps, latency, unlockCount, keepForReprobe)
     const unlockPlatforms = Object.entries(node.unlock)
       .filter(([, v]) => v?.available)
       .map(([k]) => k)
     const poolReason =
       override?.poolReason ??
       this.describeReuseReason(alive, speedMBps, latency, unlockCount, keepForReprobe, existing, {
-        removeByAlive: removeByQuality && !alive,
-        removeBySpeed: removeByQuality && alive && !speedFloorOk,
-        removeByLatency: removeByQuality && alive && speedFloorOk
+        removeByAlive,
+        removeBySpeed,
+        removeByLatency
       }, unlockPlatforms)
     return {
       keepForReprobe,
@@ -1239,6 +1352,7 @@ export class Store {
   private recheckAfterFromScore(
     qualityScore: number,
     alive: boolean,
+    aliveFailStreak: number,
     speedMBps: number,
     latency: number,
     unlockCount: number,
@@ -1246,24 +1360,14 @@ export class Store {
   ): string | null {
     if (!keepForReprobe) return null
     const now = Date.now()
-    const hours =
-      !alive
+    const hours = !alive
+      ? (aliveFailStreak <= 1 ? 2 : aliveFailStreak === 2 ? 6 : 12)
+      : speedMBps >= 10 || unlockCount >= 2
         ? 6
-        : speedMBps >= 10 || unlockCount >= 2
-          ? 6
-          : speedMBps >= 3 || latency <= 250 || unlockCount >= 1 || qualityScore >= 700
-            ? 24
-            : 48
+        : speedMBps >= 3 || latency <= 250 || unlockCount >= 1 || qualityScore >= 750
+          ? 16
+          : 36
     return new Date(now + hours * 60 * 60 * 1000).toISOString()
-  }
-
-  private qualityFailureLimit(settings: AppSettings['reusablePool']): number {
-    const limits = [
-      settings.removeAfterAliveFailures,
-      settings.removeAfterSpeedFailures,
-      settings.removeAfterLatencyFailures
-    ].filter((value) => value > 0)
-    return limits.length ? Math.min(...limits) : 0
   }
 
   private describeReuseReason(
@@ -1300,7 +1404,8 @@ export class Store {
     return reasons.join('|')
   }
 
-  private trimReusablePool(limit = 800): void {
+  private trimReusablePool(): void {
+    const limit = Math.max(100, this.getSettings().reusablePool.maxPoolSize || 1200)
     const count = Number(this.db.get<Row>('SELECT COUNT(*) AS c FROM node_pool')?.c ?? 0)
     if (count <= limit) return
     const rows = this.db.all<Row>(
@@ -1316,20 +1421,6 @@ export class Store {
 
   private pruneDeadCurrentNodes(): void {
     this.db.run('DELETE FROM nodes WHERE alive = 0 AND last_tested_at IS NOT NULL')
-  }
-
-  private pruneDeadReusableNodes(): void {
-    const rows = this.db.all<PoolRow>('SELECT * FROM node_pool')
-    const deadIds = rows
-      .map((row) => this.mapReusableNode(row))
-      .filter((node) => !node.alive)
-      .map((node) => node.poolId)
-    if (!deadIds.length) return
-    this.db.transaction(() => {
-      for (const id of deadIds) {
-        this.db.run('DELETE FROM node_pool WHERE id = ?', [id], false)
-      }
-    })
   }
 
   private sortReusableNodes(
@@ -1647,7 +1738,7 @@ export class Store {
       risk: 'unknown',
       checkedAt: ''
     })
-    return {
+    const node: NodeEntity = {
       id: String(row.id),
       fingerprint: String(row.fingerprint),
       sourceIds: safeJsonParse<string[]>(String(row.source_ids_json ?? '[]'), []),
@@ -1676,6 +1767,10 @@ export class Store {
       lastTestedAt: row.last_tested_at == null ? null : String(row.last_tested_at),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at)
+    }
+    return {
+      ...node,
+      shareUri: toShareUri(node)
     }
   }
 
@@ -1722,6 +1817,7 @@ export class Store {
         detail: security.detail,
         checkedAt: security.checkedAt || ''
       },
+      shareUri: toShareUri(node),
       poolId: String(row.id),
       qualityScore: Number(row.quality_score ?? 0),
       successStreak: Number(row.success_streak ?? 0),

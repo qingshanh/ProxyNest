@@ -13,7 +13,7 @@ const defaultFullParams = {
   speedConcurrency: 4,
   speedMinMBps: 3,
   speedTargetCount: 50,
-  speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=1048576',
+  speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
   speedTimeoutMs: 30000,
   unlockEnabled: true,
   unlockPlatforms: ['openai', 'youtube', 'netflix', 'disney'] as UnlockPlatform[],
@@ -30,11 +30,16 @@ const defaultStandaloneParams = {
   speedConcurrency: 4,
   speedMinMBps: 3,
   speedTargetCount: 50,
-  speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=1048576',
+  speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
   speedTimeoutMs: 30000,
   unlockPlatforms: ['openai', 'youtube', 'netflix', 'disney'] as UnlockPlatform[],
   unlockConcurrency: 40,
   unlockTimeoutMs: 30000
+}
+
+const normalizeTestUrl = (url: string | undefined, fallback: string): string => {
+  if (!url || url === 'https://speed.cloudflare.com/__down?bytes=1048576') return fallback
+  return url
 }
 
 const loadSavedTaskConfig = () => {
@@ -49,11 +54,16 @@ const loadSavedTaskConfig = () => {
       fullParams: {
         ...defaultFullParams,
         ...saved.fullParams,
+        speedTestUrl: normalizeTestUrl(saved.fullParams?.speedTestUrl, defaultFullParams.speedTestUrl),
         dedupeMode: saved.fullParams?.dedupeMode === 'normalized_config'
           ? 'endpoint'
           : saved.fullParams?.dedupeMode ?? defaultFullParams.dedupeMode
       },
-      standaloneParams: { ...defaultStandaloneParams, ...saved.standaloneParams }
+      standaloneParams: {
+        ...defaultStandaloneParams,
+        ...saved.standaloneParams,
+        speedTestUrl: normalizeTestUrl(saved.standaloneParams?.speedTestUrl, defaultStandaloneParams.speedTestUrl)
+      }
     }
   } catch {
     return { hasSaved: false, fullParams: defaultFullParams, standaloneParams: defaultStandaloneParams }
@@ -392,7 +402,8 @@ export function TasksPage() {
         alive: { enabled: true, concurrency: fullParams.aliveConcurrency, timeoutMs: fullParams.aliveTimeoutMs },
         speed: { enabled: fullParams.speedEnabled, concurrency: fullParams.speedConcurrency, minMBps: fullParams.speedMinMBps, targetCount: fullParams.speedTargetCount, testUrl: fullParams.speedTestUrl, timeoutMs: fullParams.speedTimeoutMs },
         unlock: { enabled: fullParams.unlockEnabled, platforms: fullParams.unlockPlatforms, concurrency: fullParams.unlockConcurrency, timeoutMs: fullParams.unlockTimeoutMs },
-        countryBackup: { enabled: fullParams.countryBackupEnabled, perCountry: fullParams.countryPerCountry }
+        countryBackup: { enabled: fullParams.countryBackupEnabled, perCountry: fullParams.countryPerCountry },
+        notifyTelegram: fullParams.notifyTelegram
       })
       subscribeRun(result.runId); fetchRuns()
     } catch (e) { alert(e instanceof Error ? e.message : '启动失败') }
@@ -464,6 +475,22 @@ export function TasksPage() {
         任务中心
       </div>
 
+      {runs.some((r) => r.status === 'running' || r.status === 'paused') && !activeRun && (
+        <div className="alert alert-info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <span>当前有后台任务正在运行，点击可查看实时节点进度</span>
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => {
+              const current = runs.find((r) => r.status === 'running' || r.status === 'paused')
+              if (current) subscribeRun(current.id)
+            }}
+          >
+            查看实时进度
+          </button>
+        </div>
+      )}
+
       <div className="grid-2" style={{ marginBottom: 24 }}>
         <div className="card">
           <div className="card-header">全量任务</div>
@@ -498,8 +525,8 @@ export function TasksPage() {
               <input type="number" value={fullParams.speedMinMBps} onChange={(e) => setFullParams({ ...fullParams, speedMinMBps: Number(e.target.value) })} />
             </div>
             <div className="form-group">
-              <label>目标数量</label>
-              <input type="number" value={fullParams.speedTargetCount} onChange={(e) => setFullParams({ ...fullParams, speedTargetCount: Number(e.target.value) })} />
+              <label>目标数量 (0=全部存活节点)</label>
+              <input type="number" min={0} value={fullParams.speedTargetCount} onChange={(e) => setFullParams({ ...fullParams, speedTargetCount: Number(e.target.value) })} />
             </div>
             <div className="form-group">
               <label>解锁并发</label>
@@ -515,7 +542,10 @@ export function TasksPage() {
             <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               每国 <input type="number" min={1} max={20} value={fullParams.countryPerCountry} onChange={(e) => setFullParams({ ...fullParams, countryPerCountry: Number(e.target.value) })} style={{ width: 72 }} />
             </label>
-            <span className="badge badge-dim">Telegram 通知按设置页任务项执行</span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input type="checkbox" checked={fullParams.notifyTelegram} onChange={(e) => setFullParams({ ...fullParams, notifyTelegram: e.target.checked })} />
+              发送 Telegram 通知
+            </label>
           </div>
           <button className="btn btn-primary" onClick={startFull}>启动全量任务</button>
         </div>
@@ -578,43 +608,79 @@ export function TasksPage() {
             <span>暂无任务记录</span>
           </div>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>ID</th><th>类型</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((run) => (
-                <tr key={run.id}>
-                  <td style={{ fontFamily: 'monospace', fontSize: '.85em' }}>{run.id.slice(0, 16)}...</td>
-                  <td><span className="badge badge-dim">{typeLabel[run.type] || run.type}</span></td>
-                  <td>
-                    <span className={`badge ${statusBadge[run.status]}`}>{statusLabel[run.status]}</span>
-                    {run.error && <span style={{ fontSize: '.8em', color: 'var(--c-danger)', marginLeft: 4 }} title={run.error}>⚠</span>}
-                  </td>
-                  <td style={{ fontSize: '.85em', color: 'var(--c-text-dim)' }}>{run.startedAt ? new Date(run.startedAt).toLocaleString('zh-CN') : '-'}</td>
-                  <td style={{ fontSize: '.85em', color: 'var(--c-text-dim)' }}>{run.finishedAt ? new Date(run.finishedAt).toLocaleString('zh-CN') : '-'}</td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button className="btn btn-ghost btn-xs" onClick={() => showRunDetail(run.id)}>详情</button>
-                      {!terminalStatuses.has(run.status) && (
-                        <>
-                          {(run.status === 'running' || run.status === 'paused') && (
-                            <button className="btn btn-ghost btn-xs" onClick={() => subscribeRun(run.id)}>查看进度</button>
+          <>
+            <div className="desktop-only" style={{ overflowX: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th><th>类型</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runs.map((run) => (
+                    <tr key={run.id}>
+                      <td style={{ fontFamily: 'monospace', fontSize: '.85em' }}>{run.id.slice(0, 16)}...</td>
+                      <td><span className="badge badge-dim">{typeLabel[run.type] || run.type}</span></td>
+                      <td>
+                        <span className={`badge ${statusBadge[run.status]}`}>{statusLabel[run.status]}</span>
+                        {run.error && <span style={{ fontSize: '.8em', color: 'var(--c-danger)', marginLeft: 4 }} title={run.error}>⚠</span>}
+                      </td>
+                      <td style={{ fontSize: '.85em', color: 'var(--c-text-dim)' }}>{run.startedAt ? new Date(run.startedAt).toLocaleString('zh-CN') : '-'}</td>
+                      <td style={{ fontSize: '.85em', color: 'var(--c-text-dim)' }}>{run.finishedAt ? new Date(run.finishedAt).toLocaleString('zh-CN') : '-'}</td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          <button className="btn btn-ghost btn-xs" onClick={() => showRunDetail(run.id)}>详情</button>
+                          {!terminalStatuses.has(run.status) && (
+                            <>
+                              {(run.status === 'running' || run.status === 'paused') && (
+                                <button className="btn btn-ghost btn-xs" onClick={() => subscribeRun(run.id)}>查看进度</button>
+                              )}
+                              {run.status === 'paused'
+                                ? <button className="btn btn-primary btn-xs" onClick={() => resumeRun(run.id)}>继续</button>
+                                : <button className="btn btn-ghost btn-xs" onClick={() => pauseRun(run.id)}>暂停</button>}
+                              <button className="btn btn-ghost btn-xs" style={{ color: 'var(--c-danger)' }} onClick={() => cancelRun(run.id)}>取消</button>
+                            </>
                           )}
-                          {run.status === 'paused'
-                            ? <button className="btn btn-primary btn-xs" onClick={() => resumeRun(run.id)}>继续</button>
-                            : <button className="btn btn-ghost btn-xs" onClick={() => pauseRun(run.id)}>暂停</button>}
-                          <button className="btn btn-ghost btn-xs" style={{ color: 'var(--c-danger)' }} onClick={() => cancelRun(run.id)}>取消</button>
-                        </>
-                      )}
-                    </div>
-                  </td>
-                </tr>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mobile-only mobile-card-list">
+              {runs.map((run) => (
+                <div key={run.id} className="mobile-item-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span className="badge badge-dim">{typeLabel[run.type] || run.type}</span>
+                    <span className={`badge ${statusBadge[run.status]}`}>{statusLabel[run.status]}</span>
+                  </div>
+                  <div style={{ fontSize: '.78em', fontFamily: 'monospace', color: 'var(--c-text-dim)' }}>{run.id}</div>
+                  <div style={{ fontSize: '.8em', color: 'var(--c-text-dim)' }}>
+                    开始：{run.startedAt ? new Date(run.startedAt).toLocaleString('zh-CN') : '-'}
+                  </div>
+                  {run.error && (
+                    <div style={{ fontSize: '.78em', color: 'var(--c-danger)', wordBreak: 'break-word' }}>{run.error}</div>
+                  )}
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button className="btn btn-ghost btn-xs" onClick={() => showRunDetail(run.id)}>详情</button>
+                    {!terminalStatuses.has(run.status) && (
+                      <>
+                        {(run.status === 'running' || run.status === 'paused') && (
+                          <button className="btn btn-primary btn-xs" onClick={() => subscribeRun(run.id)}>查看进度</button>
+                        )}
+                        {run.status === 'paused'
+                          ? <button className="btn btn-primary btn-xs" onClick={() => resumeRun(run.id)}>继续</button>
+                          : <button className="btn btn-ghost btn-xs" onClick={() => pauseRun(run.id)}>暂停</button>}
+                        <button className="btn btn-ghost btn-xs" style={{ color: 'var(--c-danger)' }} onClick={() => cancelRun(run.id)}>取消</button>
+                      </>
+                    )}
+                  </div>
+                </div>
               ))}
-            </tbody>
-          </table>
+            </div>
+          </>
         )}
         <button className="btn btn-ghost btn-sm" style={{ marginTop: 12 }} onClick={fetchRuns}>刷新</button>
       </div>

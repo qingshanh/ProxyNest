@@ -74,6 +74,8 @@ export function SettingsPage() {
   const [poolAliveFailures, setPoolAliveFailures] = useState(3)
   const [poolSpeedFailures, setPoolSpeedFailures] = useState(3)
   const [poolLatencyFailures, setPoolLatencyFailures] = useState(3)
+  const [poolMaxSize, setPoolMaxSize] = useState(1200)
+  const [smartClashTemplate, setSmartClashTemplate] = useState(true)
 
   const [githubToken, setGithubToken] = useState('')
   const [githubRawProxyPrefix, setGithubRawProxyPrefix] = useState('')
@@ -122,6 +124,8 @@ export function SettingsPage() {
       setPoolAliveFailures(data.reusablePool.removeAfterAliveFailures)
       setPoolSpeedFailures(data.reusablePool.removeAfterSpeedFailures)
       setPoolLatencyFailures(data.reusablePool.removeAfterLatencyFailures)
+      setPoolMaxSize(data.reusablePool.maxPoolSize ?? 1200)
+      setSmartClashTemplate(data.export?.smartClashTemplate ?? true)
       setTelegramEnabled(data.telegram.enabled)
       setTelegramChatId(data.telegram.chatId)
       setTelegramApiBaseUrl(data.telegram.apiBaseUrl || 'https://api.telegram.org')
@@ -181,8 +185,30 @@ export function SettingsPage() {
 
   const saveReusablePool = async () => {
     setSaving(true)
-    try { await api.settings.patch({ reusablePool: { absoluteMinSpeedMBps: poolAbsoluteMinSpeedMBps, minSpeedMBps: poolMinSpeedMBps, maxLatencyMs: poolMaxLatencyMs, removeAfterAliveFailures: poolAliveFailures, removeAfterSpeedFailures: poolSpeedFailures, removeAfterLatencyFailures: poolLatencyFailures } }); showMsg('success', '优质节点池规则已保存') }
-    catch (e) { showMsg('error', e instanceof Error ? e.message : '保存失败') }
+    try {
+      await api.settings.patch({
+        reusablePool: {
+          absoluteMinSpeedMBps: poolAbsoluteMinSpeedMBps,
+          minSpeedMBps: poolMinSpeedMBps,
+          maxLatencyMs: poolMaxLatencyMs,
+          removeAfterAliveFailures: poolAliveFailures,
+          removeAfterSpeedFailures: poolSpeedFailures,
+          removeAfterLatencyFailures: poolLatencyFailures,
+          maxPoolSize: poolMaxSize
+        }
+      })
+      showMsg('success', '优质节点池规则已保存')
+    } catch (e) { showMsg('error', e instanceof Error ? e.message : '保存失败') }
+    finally { setSaving(false) }
+  }
+
+  const saveExportSettings = async (nextSmart: boolean) => {
+    setSmartClashTemplate(nextSmart)
+    setSaving(true)
+    try {
+      await api.settings.patch({ export: { smartClashTemplate: nextSmart } })
+      showMsg('success', nextSmart ? '已开启 Clash 智能分流订阅模板，产物已重新生成' : '已切换为纯净节点列表模式，产物已重新生成')
+    } catch (e) { showMsg('error', e instanceof Error ? e.message : '保存失败') }
     finally { setSaving(false) }
   }
 
@@ -265,7 +291,7 @@ export function SettingsPage() {
               <input type="number" value={aliveConcurrency} onChange={(e) => setAliveConcurrency(Number(e.target.value))} />
             </div>
             <div className="form-group">
-              <label>测速并发 (推荐 8)</label>
+              <label>测速并发 (推荐 4)</label>
               <input type="number" value={speedConcurrency} onChange={(e) => setSpeedConcurrency(Number(e.target.value))} />
             </div>
             <div className="form-group">
@@ -328,8 +354,32 @@ export function SettingsPage() {
               <label>高延迟参考次数</label>
               <input type="number" value={poolLatencyFailures} onChange={(e) => setPoolLatencyFailures(Number(e.target.value))} />
             </div>
+            <div className="form-group">
+              <label>优质池容量上限</label>
+              <input type="number" min={100} max={5000} value={poolMaxSize} onChange={(e) => setPoolMaxSize(Number(e.target.value))} />
+            </div>
+          </div>
+          <div style={{ color: 'var(--c-text-dim)', fontSize: '.78em', marginBottom: 12, lineHeight: 1.5 }}>
+            说明：开启容错保护后，偶发单次测活失败不会立即删除优质节点（仅暂不导出并进入指数退避复检），高价值解锁节点会额外增加 1~2 次宽限次数。
           </div>
           <button className="btn btn-primary" onClick={saveReusablePool} disabled={saving}>保存</button>
+        </div>
+
+        {/* Export Template */}
+        <div className="card">
+          <div className="card-header">订阅导出格式</div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontWeight: 500 }}>
+            <input
+              type="checkbox"
+              checked={smartClashTemplate}
+              disabled={saving}
+              onChange={(e) => saveExportSettings(e.target.checked)}
+            />
+            开启 Clash / Mihomo 智能分流策略组模板
+          </label>
+          <div style={{ color: 'var(--c-text-dim)', fontSize: '.8em', marginTop: 8, lineHeight: 1.5 }}>
+            开启后，导出的 Clash YAML 会自动包含 <code>🚀 节点选择</code>、<code>♻️ 自动选择</code>、<code>⚡ 故障转移</code>、<code>🤖 OpenAI</code>、<code>🎬 流媒体</code>、按国家自动测速分组以及常见直连/分流规则；关闭则仅导出纯净的 <code>ProxyNest</code> 单一选单组。
+          </div>
         </div>
 
         {/* General */}
